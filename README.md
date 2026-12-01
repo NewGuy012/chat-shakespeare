@@ -22,6 +22,10 @@
 
 > **New to LLMs?** Read **[`docs/concepts.md`](docs/concepts.md)** for a plain-English guide to how GPT works (tokens, attention, training, and text generation), 6 hands-on experiments, and how modern frontier LLMs build on these basics.
 
+| Interactive marimo notebook ([`main.py`](main.py)) | Terminal training & text generation on Mac (Apple Silicon) |
+| :---: | :---: |
+| <img src="docs/marimo-notebook.png" alt="marimo notebook training and sample output" width="400" /> | <img src="docs/cli-sample.png" alt="CLI training and sample output" width="400" /> |
+
 ## Quickstart
 
 Requires Python `>=3.14` and [`uv`](https://docs.astral.sh/uv/) (which sets up the environment and packages for you).
@@ -79,14 +83,6 @@ uv run python -m unittest discover -s tests
 - **Cloud GPU tips:** The first GPU run takes a little longer while PyTorch optimizes code for your graphics card—pass `--no-compile` to skip this for quick tests, or keep your cache folder on persistent storage so restarts stay fast. Linux installs PyTorch for CUDA 13 by default; if a cloud GPU uses CUDA 12, configure a CUDA 12 PyTorch source in [`pyproject.toml`](pyproject.toml).
 
 </details>
-
-## Screenshots
-
-### Interactive marimo notebook (`main.py`)
-![marimo notebook training and sample output](docs/marimo-notebook.png)
-
-### Terminal training & text generation on Mac (Apple Silicon)
-![CLI training and sample output](docs/cli-sample.png)
 
 ## Default Settings by Hardware & Project Files
 
