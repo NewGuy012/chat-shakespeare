@@ -16,9 +16,9 @@
   <a href="https://molab.marimo.io/github/NewGuy012/chat-shakespeare/blob/master/main.py"><img src="https://marimo.io/molab-shield.svg" alt="Open in molab" /></a>
 </p>
 
-- **Notebook or terminal**: Run [`main.py`](main.py) as an interactive notebook to explore each step, or run [`src/train.py`](src/train.py) in your terminal.
+- **Notebook or terminal**: Run [`main.py`](main.py) as an interactive marimo studio (checkpoint leaderboard, loss curves, and token/attention X-Ray), or use the [`src/train.py`](src/train.py) and [`src/sample.py`](src/sample.py) CLIs.
 - **Works on your hardware**: Automatically picks a good model size and speed settings for your CPU, Mac (Apple Silicon), or NVIDIA GPU.
-- **From scratch or GPT-2**: Train a mini-GPT from scratch on Tiny Shakespeare, or start from pretrained GPT-2 weights.
+- **From scratch, GPT-2, or your own text**: Train a mini-GPT from scratch on Tiny Shakespeare, bring your own `.txt` corpus (`--text-file`), or start from pretrained GPT-2 weights.
 
 > **New to LLMs?** Read **[`docs/concepts.md`](docs/concepts.md)** for a plain-English guide to how GPT works (tokens, attention, training, and text generation), 6 hands-on experiments, and how modern frontier LLMs build on these basics.
 
@@ -38,13 +38,15 @@ cd chat-shakespeare
 uv sync
 ```
 
-### 2. Run the Interactive Notebook (Recommended)
+### 2. Run the Interactive Studio (Recommended)
 
 ```bash
 uv run marimo edit main.py
+# Or launch directly as an interactive web app:
+uv run marimo run main.py
 ```
 
-This opens a 5-step notebook that downloads Shakespeare, prepares the text, trains your model, and writes sample dialogue. You can change the starting prompt or creativity (`temperature`) in the last cell anytime without retraining—saved progress is reused automatically. Or view/open [`main.py` in marimo molab](https://molab.marimo.io/github/NewGuy012/chat-shakespeare/blob/master/main.py).
+This opens a reactive studio that downloads Shakespeare, prepares the text, trains your model, and lets you switch checkpoints from the leaderboard, inspect train/val loss curves, tweak generation controls (`temperature`, `top_k`, `top_p`, `seed`), and open the **X-Ray** tab to view token chips, live next-token probabilities, and attention heatmaps—saved progress is reused automatically. Or view/open [`main.py` in marimo molab](https://molab.marimo.io/github/NewGuy012/chat-shakespeare/blob/master/main.py).
 
 ### 3. Or Train & Generate in the Terminal
 
@@ -52,22 +54,31 @@ This opens a 5-step notebook that downloads Shakespeare, prepares the text, trai
 # Train with automatic settings for your machine
 uv run python src/train.py
 
-# Generate Shakespeare from the trained model
-uv run python -c "import sys; sys.path.insert(0, 'src'); from hyperparameters import TrainConfig; from sample import SampleConfig, sample; sample(TrainConfig.auto(), SampleConfig(start='ROMEO:\n'))"
+# Stream generated Shakespeare from the trained model
+uv run python src/sample.py --prompt $'ROMEO:\n'
+
+# Or start an interactive prompt REPL, or rank saved checkpoints
+uv run python src/sample.py --interactive
+uv run python src/sample.py --list
 ```
 
-Want to fine-tune pretrained GPT-2 instead of training from scratch?
+Want to train on your own text file, or fine-tune pretrained GPT-2 instead?
 
 ```bash
+uv run python src/train.py --text-file path/to/corpus.txt
 uv run python src/train.py --init-from gpt2 --lr 3e-4
 ```
 
 <details>
-<summary>More options: multiple GPUs, tests, and cloud GPU tips</summary>
+<summary>More options: sampling controls, multiple GPUs, tests, and cloud GPU tips</summary>
 
 ```bash
 # Use the classic GPT-2 design, or stop early if training stops improving
 uv run python src/train.py --arch gpt2 --early-stopping 3
+
+# Greedy decoding (temperature=0), nucleus sampling (top-p), or reproducible seed
+uv run python src/sample.py --prompt $'HAMLET:\n' --temperature 0
+uv run python src/sample.py --prompt $'ROMEO:\n' --top-p 0.9 --seed 42 --stop-on-eot
 
 # Run on multiple GPUs, or force CPU mode
 uv run accelerate launch --multi_gpu --mixed_precision bf16 src/train.py
@@ -75,6 +86,7 @@ uv run accelerate launch --cpu src/train.py
 
 # See all command-line options
 uv run python src/train.py --help
+uv run python src/sample.py --help
 
 # Run tests
 uv run python -m unittest discover -s tests
@@ -94,8 +106,8 @@ The code automatically scales the model to fit your device (and adjusts batch si
 | Apple Silicon Mac | ~11.02M params (`6` layers) | 256 tokens | Fast 16-bit (`bf16`) |
 | NVIDIA GPU | ~11.02M params (`6` layers) | 256 tokens | Fast 16-bit (`bf16` / `fp16`) |
 
-- [`main.py`](main.py) — Interactive 5-step marimo notebook (best place to start)
-- [`src/`](src) — Core Python code for tokenizing, model building, training, and generating text
+- [`main.py`](main.py) — Interactive marimo studio (configure, train, leaderboard, playground, and X-Ray)
+- [`src/`](src) — Core Python code for tokenizing, model building, training, sampling CLI, and charts
 - [`docs/concepts.md`](docs/concepts.md) — Beginner's guide, 6 hands-on experiments, full [hardware preset details](docs/concepts.md#44-hardware-tricks-presets-mixed-precision-accumulation-and-accelerate), and [code reading map](docs/concepts.md#code-reading-map)
 - `data/` — Downloaded text, tokens, and saved models (created automatically on first run)
 

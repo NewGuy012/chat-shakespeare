@@ -1,6 +1,6 @@
 # How Chat Shakespeare Works: A Beginner's Guide to Building an LLM
 
-Chat Shakespeare is a minimal, from-scratch **GPT (Generative Pre-trained Transformer)** written in ~2,000 lines of readable Python across five modules in [`src/`](../src). It uses the exact same core architecture as GPT-2 and modern Large Language Models (LLMs) — just scaled down so you can train one on your own laptop, inspect every line of code, and learn by experimenting.
+Chat Shakespeare is a minimal, from-scratch **GPT (Generative Pre-trained Transformer)** written in ~2,950 lines of readable Python across six modules in [`src/`](../src). It uses the exact same core architecture as GPT-2 and modern Large Language Models (LLMs) — just scaled down so you can train one on your own laptop, inspect every line of code, and learn by experimenting.
 
 You don't need a PhD or a heavy math background to follow along. If you know basic Python and have heard of arrays (tensors), you're ready.
 
@@ -24,7 +24,7 @@ You don't need a PhD or a heavy math background to follow along. If you know bas
   - [4.2 Backpropagation, AdamW, and Gradient Clipping](#42-backpropagation-adamw-and-gradient-clipping)
   - [4.3 Learning Rate Schedule: Warmup and Cosine Decay](#43-learning-rate-schedule-warmup-and-cosine-decay)
   - [4.4 Hardware Tricks: Presets, Mixed Precision, Accumulation, and Accelerate](#44-hardware-tricks-presets-mixed-precision-accumulation-and-accelerate)
-  - [4.5 Smart Caching and Portable Checkpoints](#45-smart-caching-and-portable-checkpoints)
+  - [4.5 Smart Caching, Portable Checkpoints, and Leaderboard](#45-smart-caching-portable-checkpoints-and-leaderboard)
 - [Step 5: Sampling (Generating New Shakespeare)](#step-5-sampling-generating-new-shakespeare)
 - [Beyond Chat Shakespeare: How Frontier LLMs Like Gemini 4 Are Trained](#beyond-chat-shakespeare-how-frontier-llms-like-gemini-4-are-trained)
   - [Pretraining at Frontier Scale: Data, Long Context, and Multimodality](#pretraining-at-frontier-scale-data-long-context-and-multimodality)
@@ -65,12 +65,12 @@ flowchart LR
     G --> H["Generated Shakespeare"]
 ```
 
-[`main.py`](../main.py) wires all four stages together inside an interactive [marimo](https://marimo.io) notebook across five small cells:
-1. **Configure** — [`TrainConfig.auto()`](../src/hyperparameters.py#L502-L567) picks hardware-aware defaults for your CPU, Apple Silicon, or CUDA GPU.
-2. **Tokenize** — [`prepare_tokens()`](../src/tokenizer.py#L198-L213) downloads and tokenizes Tiny Shakespeare once (reusing the cache on future runs).
-3. **Train** — [`ensure_checkpoint()`](../src/train.py#L482-L497) trains the model and saves a fingerprinted checkpoint (or skips straight to the cache if that config was already trained).
-4. **Load** — [`load_checkpoint()`](../src/train.py#L203-L233) loads the weights into memory in its own cell.
-5. **Sample** — [`sample()`](../src/sample.py#L37-L98) generates new Shakespeare — and because loading is a separate cell, you can tweak `temperature`, `top_k`, or your prompt and re-generate instantly without reloading weights or retraining!
+[`main.py`](../main.py) wires all four stages together inside an interactive [marimo](https://marimo.io) studio:
+1. **Configure** — [`TrainConfig.auto()`](../src/hyperparameters.py#L547-L619) picks hardware-aware defaults for your CPU, Apple Silicon, or CUDA GPU (or points `--text-file` at your own `.txt` corpus).
+2. **Tokenize** — [`prepare_tokens()`](../src/tokenizer.py#L265-L288) downloads Tiny Shakespeare (or splits a custom text file) and tokenizes it once, reusing the cache on future runs.
+3. **Train** — [`ensure_checkpoint()`](../src/train.py#L511-L527) trains the model and saves a fingerprinted checkpoint with step-by-step loss history (or skips straight to the cache).
+4. **Leaderboard & Load** — [`list_checkpoints()`](../src/train.py#L549-L621) ranks local runs by Bits-Per-Byte (BPB), and [`load_checkpoint()`](../src/train.py#L204-L234) loads the selected model into memory alongside its training loss curve.
+5. **Playground & X-Ray** — [`sample()`](../src/sample.py#L161-L222) and [`GPT.inspect()`](../src/model.py#L708-L753) power live generation controls (`temperature`, `top_k`, `top_p`, `seed`, `stop_on_eot`) plus colored token chips, next-token probability bars, and per-head attention heatmaps via [`src/visualize.py`](../src/visualize.py).
 
 ---
 
@@ -102,24 +102,25 @@ A small Byte-Pair Encoding (BPE) vocabulary trained directly on Tiny Shakespeare
 - **No wasted parameters or OOV errors:** Unlike GPT-2's 50,257-token table (where most tokens never appear in Shakespeare), every token in a 1,024-token vocabulary is learned directly from the corpus, and byte-level fallback (starting from the 256 raw byte values plus `<|endoftext|>`, hence the minimum `bpe_vocab_size = 257`) handles any UTF-8 prompt character cleanly.
 
 > **Why pad model vocab sizes up to multiples of 64?**  
-> GPUs and modern CPU vector instructions run matrix multiplications fastest when dimensions are clean multiples of 64. [`pad_vocab_size()`](../src/hyperparameters.py#L64-L68) automatically rounds the model's embedding table up (`65 → 128`, `50,257 → 50,304`, while `1,024 = 16 × 64` is already aligned!). During text generation, any padded slots are masked out so the model can never sample a fake token ID.
+> GPUs and modern CPU vector instructions run matrix multiplications fastest when dimensions are clean multiples of 64. [`pad_vocab_size()`](../src/hyperparameters.py#L65-L69) automatically rounds the model's embedding table up (`65 → 128`, `50,257 → 50,304`, while `1,024 = 16 × 64` is already aligned!). During text generation, any padded slots are masked out so the model can never sample a fake token ID.
 
-### Train Split vs. Validation Split
-[`src/tokenizer.py`](../src/tokenizer.py) caches each tokenizer in its own folder under `data/tokens/<tokenizer>/` (e.g., `bpe-1024`, `bpe-512`, `char`, `gpt2` — so switching tokenizers never overwrites earlier work) and saves two split files:
-- `data/tokens/bpe-1024/train.safetensors` — the text the model studies from.
-- `data/tokens/bpe-1024/val.safetensors` — text kept **hidden** from training so we can test whether the model is genuinely learning Shakespearean style or just memorizing the training text.
+### Train Split, Validation Split, and Custom Text Files (`--text-file`)
+[`src/tokenizer.py`](../src/tokenizer.py) caches each tokenizer in its own folder under `data/tokens/<tokenizer>/` (or `data/tokens/<corpus_id>/<tokenizer>/` when training on a custom `--text-file`, where `corpus_id` includes a SHA-256 prefix of the file contents so edits never clobber or silently reuse stale tokens) and saves two split files:
+- `train.safetensors` — the text the model studies from (for custom text files, [`load_text_file()`](../src/tokenizer.py#L45-L76) splits 90%/10% near a newline boundary).
+- `val.safetensors` — text kept **hidden** from training so we can test whether the model is genuinely learning style or just memorizing the training text.
+- `meta.json` — stores tokenizer metadata plus `train_bytes`, `val_bytes`, `train_tokens`, `val_tokens`, and `eot_token_id` so training can compute tokenizer-independent **Bits-Per-Byte (BPB)**.
 
 ### Why `safetensors`, atomic JSON writes, and pinned Hub revisions?
 Older tutorials often save data with Python's `pickle`. Pickle files can execute arbitrary code when loaded (a security hazard) and aren't human-readable. Instead, this repo builds caching with safety and reproducibility in mind:
-- **`.safetensors`** for raw numeric tensors — fast, zero arbitrary code execution, and validated via header checks in [`tokens_ready()`](../src/tokenizer.py#L173-L195).
-- **Atomic writes (`meta.json` last)**: [`tokenize_bpe()`](../src/tokenizer.py#L93-L133), [`tokenize_char()`](../src/tokenizer.py#L77-L90), and [`tokenize_gpt2()`](../src/tokenizer.py#L136-L154) are pure functions; [`save_tokens()`](../src/tokenizer.py#L157-L170) writes each file to a temporary sibling first ([`atomic_path()`](../src/hyperparameters.py#L90-L104)) and writes `meta.json` **last** so a Ctrl+C mid-save can never leave a half-written cache that looks complete. When loading BPE, [`load_tokenizer()`](../src/tokenizer.py#L216-L263) always reads the fixed `tokenizer.json` inside `token_dir` so untrusted metadata can't point outside the cache directory.
+- **`.safetensors`** for raw numeric tensors — fast, zero arbitrary code execution, and validated via header checks in [`tokens_ready()`](../src/tokenizer.py#L240-L262).
+- **Atomic writes (`meta.json` last)**: [`tokenize_bpe()`](../src/tokenizer.py#L143-L190), [`tokenize_char()`](../src/tokenizer.py#L117-L140), and [`tokenize_gpt2()`](../src/tokenizer.py#L193-L221) are pure functions; [`save_tokens()`](../src/tokenizer.py#L224-L237) writes each file to a temporary sibling first ([`atomic_path()`](../src/hyperparameters.py#L92-L105)) and writes `meta.json` **last** so a Ctrl+C mid-save can never leave a half-written cache that looks complete. When loading BPE, [`load_tokenizer()`](../src/tokenizer.py#L291-L338) always reads the fixed `tokenizer.json` inside `token_dir` so untrusted metadata can't point outside the cache directory.
 - **Pinned Hugging Face Hub revisions** in [`src/tokenizer.py`](../src/tokenizer.py#L28-L29) (`Trelis/tiny-shakespeare`) and [`src/hyperparameters.py`](../src/hyperparameters.py#L37-L42) (pretrained GPT-2 weights) so downloads are 100% reproducible.
 
 ---
 
 ## Step 2: Training Data (Context Windows and Shifted Targets)
 
-> **Code:** [`TokenBatcher`](../src/train.py#L88-L161) and [`_build_batcher`](../src/train.py#L164-L184) in `src/train.py`
+> **Code:** [`TokenBatcher`](../src/train.py#L89-L162) and [`_build_batcher`](../src/train.py#L165-L185) in `src/train.py`
 
 Where do the "right answers" come from if nobody manually labeled Shakespeare?
 
@@ -146,10 +147,10 @@ Notice how clever this is! One chunk of length `T = 8` doesn't just give the mod
 We then group `batch_size` (written `B`) independent chunks together into a 2D tensor of shape **`(B, T)`** so the CPU or GPU crunches many windows in parallel.
 
 ### Fast, Deterministic Batching with `TokenBatcher`
-Because Tiny Shakespeare's tokenized splits are only a few megabytes, [`TokenBatcher`](../src/train.py#L88-L161) automatically optimizes memory placement:
+Because Tiny Shakespeare's tokenized splits are only a few megabytes, [`TokenBatcher`](../src/train.py#L89-L162) automatically optimizes memory placement:
 - **Small splits (`<= 256 MB`)**: kept directly on your CPU, MPS, or CUDA device so random `(B, T)` batches are gathered on the fly with vectorized indexing (`starts[:, None] + offsets[None, :]`) and zero per-step host-to-device copies.
 - **Large splits (`> 256 MB`)**: kept in CPU RAM, transferring only each sampled `(B, T)` batch (using `non_blocking=True` on CUDA).
-- **Reproducible batches**: each split and distributed worker gets its own seeded `torch.Generator`, and [`iter_eval()`](../src/train.py#L152-L161) resets a fresh seeded generator every evaluation so validation loss comparisons stay apples-to-apples across training steps.
+- **Reproducible batches**: each split and distributed worker gets its own seeded `torch.Generator`, and [`iter_eval()`](../src/train.py#L153-L162) resets a fresh seeded generator every evaluation so validation loss comparisons stay apples-to-apples across training steps.
 
 ---
 
@@ -166,7 +167,7 @@ From-scratch training defaults to **`arch="modern"`**, which keeps the classic T
 | **MLP activation** | **`ReLU²`** (`F.relu(h).square()`) | `GELU` (`F.gelu(h, approximate="tanh")`) |
 | **Linear biases** | `bias=False` by default for scratch training | `bias=True` when loading pretrained GPT-2 |
 
-Let's follow a batch of token IDs of shape `(B, T)` as it travels from the front of [`GPT.forward`](../src/model.py#L304-L344) to the final next-token predictions:
+Let's follow a batch of token IDs of shape `(B, T)` as it travels from the front of [`GPT.forward`](../src/model.py#L421-L468) to the final next-token predictions:
 
 ```mermaid
 flowchart TD
@@ -182,7 +183,7 @@ flowchart TD
 
 ### 3.1 Embeddings: Meaning and Position
 
-> **Code:** [`Transformer`](../src/model.py#L245-L272), [`_build_rope_cache`](../src/model.py#L79-L91), and [`_apply_rope`](../src/model.py#L94-L98)
+> **Code:** [`Transformer`](../src/model.py#L268-L295), [`_build_rope_cache`](../src/model.py#L81-L93), and [`_apply_rope`](../src/model.py#L96-L100)
 
 Token ID `42` isn't "greater than" token ID `10` — they are just arbitrary labels. So the very first step converts each integer ID into a **vector** of `n_embd` (e.g., `128` on CPU, `384` on MPS/CUDA, `768` on GPT-2 Small) learnable floating-point numbers:
 
@@ -199,7 +200,7 @@ Now every token at every position has its own rich vector of size `C = n_embd`, 
 
 ### 3.2 The Transformer Block: Communicate, Then Think
 
-> **Code:** [`Block`](../src/model.py#L224-L242)
+> **Code:** [`Block`](../src/model.py#L242-L265)
 
 The core of GPT is simply a stack of `n_layer` identical **Transformer Blocks** (4 layers on CPU, 6 on MPS/CUDA, 12 on GPT-2 Small, up to 48 on GPT-2 XL). Each block updates every token's vector in two stages:
 
@@ -218,7 +219,7 @@ Repeating this 4 to 6 times lets the network build progressively higher-level un
 
 ### 3.3 Causal Self-Attention: Looking Backward for Context
 
-> **Code:** [`CausalSelfAttention`](../src/model.py#L145-L207)
+> **Code:** [`CausalSelfAttention`](../src/model.py#L147-L225)
 
 Self-attention is the breakthrough idea from *"Attention Is All You Need"*. Here's the intuition:
 
@@ -254,12 +255,12 @@ Instead of doing one big attention lookup over all `n_embd` numbers, we split ea
 - Afterward, the heads are stitched back together into `(B, T, C)` and mixed via `c_proj`.
 
 > **Modern Upgrades Inside Attention:**
-> - **Fused Attention (`F.scaled_dot_product_attention`)**: [`src/model.py`](../src/model.py#L198-L205) lets PyTorch handle scaling, masking, softmax, and dropout in one call — automatically dispatching to ultra-fast fused kernels (like FlashAttention on CUDA). During training it sets `is_causal=True`; during KV-cached decoding it automatically adapts the causal mask for single-token or multi-token appends.
-> - **QK-Norm (`arch="modern"`)**: Right before RoPE rotation, queries and keys each pass through per-head [`RMSNorm`](../src/model.py#L64-L76). Without it, attention dot products can occasionally spike at higher learning rates and cause softmax to collapse onto a single token.
+> - **Fused Attention (`F.scaled_dot_product_attention`)**: [`src/model.py`](../src/model.py#L216-L223) lets PyTorch handle scaling, masking, softmax, and dropout in one call — automatically dispatching to ultra-fast fused kernels (like FlashAttention on CUDA). During training it sets `is_causal=True`; during KV-cached decoding it automatically adapts the causal mask for single-token or multi-token appends. (When inspecting a prompt in X-Ray mode, `attn_out` opts into explicit attention weights without slowing down training or sampling.)
+> - **QK-Norm (`arch="modern"`)**: Right before RoPE rotation, queries and keys each pass through per-head [`RMSNorm`](../src/model.py#L66-L78). Without it, attention dot products can occasionally spike at higher learning rates and cause softmax to collapse onto a single token.
 
 ### 3.4 The MLP: Thinking About What Was Gathered
 
-> **Code:** [`MLP`](../src/model.py#L210-L221)
+> **Code:** [`MLP`](../src/model.py#L228-L239)
 
 After attention gathers context across positions, each token independently passes through a two-layer **Multi-Layer Perceptron (MLP)** (also called a Feed-Forward Network):
 
@@ -269,11 +270,15 @@ After attention gathers context across positions, each token independently passe
 
 ### 3.5 Residual Connections and Normalization
 
-Look again at those two lines in [`Block.forward`](../src/model.py#L232-L242):
+Look again at those two lines in [`Block.forward`](../src/model.py#L250-L265):
 
 ```python
 x = x + self.attn(
-    self.ln_1(x), rope=rope, pos_offset=pos_offset, kv_cache=kv_cache
+    self.ln_1(x),
+    rope=rope,
+    pos_offset=pos_offset,
+    kv_cache=kv_cache,
+    attn_out=attn_out,
 )
 return x + self.mlp(self.ln_2(x))
 ```
@@ -281,30 +286,30 @@ return x + self.mlp(self.ln_2(x))
 Two quiet engineering ideas here are what make deep Transformers actually trainable:
 
 - **Residual Connections (`x + ...`)**: Instead of overwriting `x`, each layer adds a *refinement* onto `x`. Think of `x` as a clean "information highway" running straight from the input to the output. During backpropagation, gradients can flow directly down that highway without fading away (*vanishing gradients*).
-  *(This is also why [`GPT.__init__`](../src/model.py#L285-L288) scales down the initial weights of every `c_proj` layer by $1 / \sqrt{2 \cdot n_{\text{layer}}}$: it keeps the residual stream from growing wildly as more blocks add onto it.)*
+  *(This is also why [`GPT.__init__`](../src/model.py#L393-L405) scales down the initial weights of every `c_proj` layer by $1 / \sqrt{2 \cdot n_{\text{layer}}}$: it keeps the residual stream from growing wildly as more blocks add onto it.)*
 - **Pre-Norm (`ln_1`, `ln_2`, `ln_f`)**: Before entering attention or the MLP, each token vector's magnitude is rescaled so numbers neither explode nor shrink to zero across layers:
-  - **`RMSNorm`** (default in `modern`, [`src/model.py`](../src/model.py#L64-L76)): divides by the vector's root-mean-square magnitude and applies a learned scale (skipping mean-centering for speed and simplicity, while cleanly matching the activation dtype under mixed-precision autocast).
+  - **`RMSNorm`** (default in `modern`, [`src/model.py`](../src/model.py#L66-L78)): divides by the vector's root-mean-square magnitude and applies a learned scale (skipping mean-centering for speed and simplicity, while cleanly matching the activation dtype under mixed-precision autocast).
   - **`LayerNorm`** (used in `gpt2`): subtracts the mean and divides by the standard deviation before scaling.
 
 ### 3.6 Predicting the Next Token and Weight Tying
 
-> **Code:** [`GPT.__init__`](../src/model.py#L276-L288) and [`GPT.forward`](../src/model.py#L304-L344)
+> **Code:** [`GPT.__init__`](../src/model.py#L393-L405) and [`GPT.forward`](../src/model.py#L421-L468)
 
 After the final Transformer block and final normalization (`ln_f`), the **language modeling head (`lm_head`)** projects each token's `n_embd` vector into `vocab_size` raw scores called **logits** — one score for every token in the vocabulary.
 
 Two neat details in [`src/model.py`](../src/model.py):
 - **Weight Tying** (`self.transformer.wte.weight = self.lm_head.weight`): The input token embedding table and the final output projection share the **exact same matrix**! Intuitively, if two tokens behave similarly going *in*, they should also occupy similar directions coming *out*. This cuts down parameter count and improves generalization.
-- **Training & inference fast paths**: During training (`targets is not None` with `return_logits=False`), `GPT.forward` computes cross-entropy loss and returns `(None, loss)` so mixed-precision wrappers never keep a giant logits tensor alive. During text generation (`targets is None`), we only run `lm_head` on the very last position `x[:, [-1], :]` and reuse cached keys/values via [`KVCache`](../src/model.py#L107-L142).
+- **Training & inference fast paths**: During training (`targets is not None` with `return_logits=False`), `GPT.forward` computes cross-entropy loss and returns `(None, loss)` so mixed-precision wrappers never keep a giant logits tensor alive. During text generation (`targets is None`), we only run `lm_head` on the very last position `x[:, [-1], :]` and reuse cached keys/values via [`KVCache`](../src/model.py#L109-L144).
 
 ### 3.7 Bonus: Loading Real Pretrained GPT-2 Weights
 
-> **Code:** [`GPT.from_pretrained`](../src/model.py#L374-L446), [`crop_block_size`](../src/model.py#L346-L371), and [`infer_arch_from_weights`](../src/hyperparameters.py#L123-L131)
+> **Code:** [`GPT.from_pretrained`](../src/model.py#L498-L570), [`crop_block_size`](../src/model.py#L470-L495), and [`infer_arch_from_weights`](../src/hyperparameters.py#L124-L132)
 
 Even though [`src/model.py`](../src/model.py) is compact, switching `arch="gpt2"` makes it **architecturally identical to OpenAI's GPT-2** across all four sizes (`gpt2` 124M, `gpt2-medium` 355M, `gpt2-large` 774M, `gpt2-xl` 1.5B):
 - `GPT.from_pretrained("gpt2")` downloads the official `model.safetensors` weights straight from a pinned Hugging Face Hub revision — without even needing the `transformers` library or `pickle`.
 - It transposes OpenAI's 4 `Conv1D` matrices to match PyTorch's `nn.Linear`, pads the 50,257-row vocabulary cleanly to `50,304` (zeroing the 47 padding rows), and verifies that every expected weight key matches strictly.
-- **Automatic detection**: passing `--init-from gpt2` automatically sets `arch="gpt2"` and `tokenizer="gpt2"`. You can also pass any saved local checkpoint folder (`--init-from data/checkpoints/<run>`) to continue fine-tuning; both [`TrainConfig.auto`](../src/hyperparameters.py#L502-L567) and [`load_checkpoint`](../src/train.py#L203-L233) inspect `model.safetensors` keys (`wpe.weight`) via [`infer_arch_from_weights()`](../src/hyperparameters.py#L123-L131) so saved checkpoints always load with the right architecture.
-- **Shorter context fine-tuning**: if you fine-tune 1,024-context GPT-2 (or any checkpoint) with a smaller `block_size` (e.g., `block_size=256`), [`crop_block_size()`](../src/model.py#L346-L371) cleanly trims `wpe` / `pos` (or the RoPE tables in `modern`) to fit.
+- **Automatic detection**: passing `--init-from gpt2` automatically sets `arch="gpt2"` and `tokenizer="gpt2"`. You can also pass any saved local checkpoint folder (`--init-from data/checkpoints/<run>`) to continue fine-tuning; both [`TrainConfig.auto`](../src/hyperparameters.py#L547-L619) and [`load_checkpoint`](../src/train.py#L204-L234) inspect `model.safetensors` keys (`wpe.weight`) via [`infer_arch_from_weights()`](../src/hyperparameters.py#L124-L132) so saved checkpoints always load with the right architecture.
+- **Shorter context fine-tuning**: if you fine-tune 1,024-context GPT-2 (or any checkpoint) with a smaller `block_size` (e.g., `block_size=256`), [`crop_block_size()`](../src/model.py#L470-L495) cleanly trims `wpe` / `pos` (or the RoPE tables in `modern`) to fit.
 
 ---
 
@@ -342,10 +347,10 @@ $$\text{Expected initial loss} = -\ln\!\left(\frac{1}{V}\right) = \ln(V)$$
 - **65-character tokenizer** (`--tokenizer char`, padded to $V = 128$ in the model): $\ln(128) \approx 4.85$ *(even though only 65 characters exist, the random initial weights spread probability across all 128 padded slots; within a few steps the model learns to push the 63 unused slots toward zero!)*.
 - **GPT-2 BPE from scratch** (`--tokenizer gpt2`, padded to $V = 50,304$): $\ln(50304) \approx 10.83$.
 
-When you run training, watch **Step 0** in the logs — it will start right around that theoretical baseline! *(Note: raw cross-entropy loss rises with larger vocabularies because each step predicts one of $V$ tokens instead of one character, so only compare losses directly across checkpoints that share the same tokenizer.)*
+When you run training, watch **Step 0** in the logs — it will start right around that theoretical baseline! *(Note: raw cross-entropy loss rises with larger vocabularies because each step predicts one of $V$ tokens instead of one character. To compare `char`, `bpe`, and `gpt2` models apples-to-apples, [`compute_bpb()`](../src/tokenizer.py#L360-L405) converts `val loss` into **Bits-Per-Byte (BPB)**: $\text{BPB} = (\text{val\_loss} / \ln 2) \times (\text{val\_tokens} / \text{val\_bytes})$ — lower BPB always means better compression of the original text, regardless of tokenizer.)*
 
-#### Watching Logs, Overfitting, and Early Stopping
-Every `log_iters` steps (and on the final iteration), [`estimate_loss`](../src/train.py#L286-L308) evaluates the average loss on both `train` and `val` splits, and [`train`](../src/train.py#L311-L429) prints `train loss`, `val loss`, gradient `norm`, and throughput (`ms/iter` and `tok/s`):
+#### Watching Logs, Overfitting, Early Stopping, and History
+Every `log_iters` steps (and on the final iteration), [`estimate_loss`](../src/train.py#L287-L309) evaluates the average loss on both `train` and `val` splits, and [`train`](../src/train.py#L312-L449) prints `train loss`, `val loss`, `val bpb`, gradient `norm`, and throughput (`ms/iter` and `tok/s`), while recording a `history` list for the notebook loss curves:
 - **Healthy learning**: both `train loss` and `val loss` drop together.
 - **Overfitting**: `train loss` keeps dropping, while `val loss` flattens out or starts **rising** — meaning the model is memorizing the training lines instead of learning general Shakespearean patterns.
 - **Early stopping**: pass `--early-stopping N` (or `early_stopping_patience=N`) to snapshot the best validation weights in CPU memory whenever `val loss` improves, stop automatically after `N` consecutive non-improving evaluations, and restore those best weights before saving!
@@ -353,16 +358,16 @@ Every `log_iters` steps (and on the final iteration), [`estimate_loss`](../src/t
 ### 4.2 Backpropagation, AdamW, and Gradient Clipping
 
 - **Backpropagation (`accelerator.backward(loss)`)**: Uses calculus (the chain rule) to compute a **gradient** for every single weight — a number saying *"if you nudge this weight slightly up, does the loss go up or down, and by how much?"*
-- **Gradient Clipping (`grad_clip = 1.0`)**: Occasionally a weird batch produces a giant gradient spike that can derail training. Whenever gradients synchronize (`accelerator.sync_gradients`), clipping caps the combined gradient length (printed as `norm`) to `1.0` so no single step causes an explosion — and [`train`](../src/train.py#L311-L429) keeps that scalar on-device until `log_iters` so async GPU/MPS queues never stall between log intervals.
-- **AdamW Optimizer ([`configure_optimizers`](../src/model.py#L448-L461))**: Rather than taking blind fixed-size steps, AdamW tracks:
+- **Gradient Clipping (`grad_clip = 1.0`)**: Occasionally a weird batch produces a giant gradient spike that can derail training. Whenever gradients synchronize (`accelerator.sync_gradients`), clipping caps the combined gradient length (printed as `norm`) to `1.0` so no single step causes an explosion — and [`train`](../src/train.py#L312-L449) keeps that scalar on-device until `log_iters` so async GPU/MPS queues never stall between log intervals.
+- **AdamW Optimizer ([`configure_optimizers`](../src/model.py#L572-L585))**: Rather than taking blind fixed-size steps, AdamW tracks:
   - **Momentum (`beta1 = 0.9`)**: smooths noisy gradients across steps.
   - **Adaptive step size (`beta2 = 0.99`, or `0.95` on `>=40GB` GPUs with larger batch size 128)**: automatically takes smaller steps on sensitive parameters and larger steps on quiet ones.
-  - **Weight Decay (`weight_decay = 0.1`)**: gently shrinks 2D weight matrices toward zero every step to discourage memorization (notice how [`configure_optimizers`](../src/model.py#L448-L461) intentionally skips weight decay on 1D biases and norm parameters!).
+  - **Weight Decay (`weight_decay = 0.1`)**: gently shrinks 2D weight matrices toward zero every step to discourage memorization (notice how [`configure_optimizers`](../src/model.py#L572-L585) intentionally skips weight decay on 1D biases and norm parameters!).
   - **`fused=True`**: combines all the optimizer math into a single fast kernel.
 
 ### 4.3 Learning Rate Schedule: Warmup and Cosine Decay
 
-> **Code:** [`get_lr`](../src/train.py#L187-L200)
+> **Code:** [`get_lr`](../src/train.py#L188-L201)
 
 The **learning rate (`lr`)** controls how big a step the optimizer takes. Keeping it constant isn't ideal, so this repo uses the industry-standard schedule:
 
@@ -381,11 +386,11 @@ LR
 ```
 
 1. **Linear Warmup (`warmup_iters`)**: Weights start random, so early gradients are noisy. Ramping LR gently from near `0` up to `learning_rate` prevents early instability.
-2. **Cosine Decay**: Gradually lowers LR down to `min_lr` (10% of peak LR) along a smooth cosine curve so the model makes broad progress early and fine-grained refinements late. *(Setting `lr_decay_iters=0` disables decay and keeps LR constant after warmup; [`TrainConfig.auto()`](../src/hyperparameters.py#L502-L567) also automatically syncs `lr_decay_iters = max_iters` and `min_lr = 0.1 * learning_rate` whenever you override `max_iters` or `learning_rate`.)*
+2. **Cosine Decay**: Gradually lowers LR down to `min_lr` (10% of peak LR) along a smooth cosine curve so the model makes broad progress early and fine-grained refinements late. *(Setting `lr_decay_iters=0` disables decay and keeps LR constant after warmup; [`TrainConfig.auto()`](../src/hyperparameters.py#L547-L619) also automatically syncs `lr_decay_iters = max_iters` and `min_lr = 0.1 * learning_rate` whenever you override `max_iters` or `learning_rate`.)*
 
 ### 4.4 Hardware Tricks: Presets, Mixed Precision, Accumulation, and Accelerate
 
-> **Code:** [`TrainConfig.auto`](../src/hyperparameters.py#L502-L567), [`_device_preset`](../src/hyperparameters.py#L203-L246), and [`build_accelerator`](../src/train.py#L53-L85)
+> **Code:** [`TrainConfig.auto`](../src/hyperparameters.py#L547-L619), [`_device_preset`](../src/hyperparameters.py#L224-L267), and [`build_accelerator`](../src/train.py#L54-L86)
 
 Modern LLM training uses a few practical tricks so bigger models run fast on modest hardware — all built right into this repo via [Hugging Face Accelerate](https://huggingface.co/docs/accelerate) and automatically configured by `TrainConfig.auto()`:
 
@@ -400,11 +405,11 @@ Modern LLM training uses a few practical tricks so bigger models run fast on mod
 - **Mixed Precision (`bf16` / `fp16` vs. `fp32`)**: Standard floats (`fp32`) use 32 bits per number. Brain Float 16 (`bf16`, used on Apple Silicon macOS 14+ and modern CUDA GPUs) uses half the memory and multiplies much faster, while `accelerator.autocast()` keeps numerically sensitive ops safe (plus TF32 matmul precision on CUDA). *(Note: Apple MPS does not support `fp16` autocast, so `TrainConfig` validates that MPS only uses `bf16` or `no`.)*
 - **Gradient Accumulation (`gradient_accumulation_steps`)**: Larger batches give cleaner gradient estimates, but might not fit in RAM/VRAM. Instead of running one giant batch of 64, we run **2 micro-batches of 32**, add their gradients together inside `with accelerator.accumulate(model):`, and only update the weights once! Same math as batch size 64, half the peak memory.
 - **On-device batching (`TokenBatcher`) & `torch.compile` (`reduce-overhead`)**: Keeps small datasets resident on-device for zero-copy static `(B, T)` batches and enables CUDA Graphs (`mode="reduce-overhead"`) on CUDA GPUs to cut down kernel launch overhead.
-- **One Codebase, Any Hardware**: `Accelerate` lets the exact same [`train()`](../src/train.py#L311-L429) function run on CPU, Apple Silicon (`mps`), a single CUDA GPU, or multiple GPUs (`accelerate launch --multi_gpu`, with `gradient_as_bucket_view=True` and `bf16` DDP communication hooks on CUDA).
+- **One Codebase, Any Hardware**: `Accelerate` lets the exact same [`train()`](../src/train.py#L312-L449) function run on CPU, Apple Silicon (`mps`), a single CUDA GPU, or multiple GPUs (`accelerate launch --multi_gpu`, with `gradient_as_bucket_view=True` and `bf16` DDP communication hooks on CUDA).
 
-### 4.5 Smart Caching and Portable Checkpoints
+### 4.5 Smart Caching, Portable Checkpoints, and Leaderboard
 
-> **Code:** [`TrainConfig.fingerprint`](../src/hyperparameters.py#L396-L440), [`save_checkpoint`](../src/train.py#L432-L458), [`checkpoint_ready`](../src/train.py#L461-L479), and [`ensure_checkpoint`](../src/train.py#L482-L497)
+> **Code:** [`TrainConfig.fingerprint`](../src/hyperparameters.py#L432-L478), [`save_checkpoint`](../src/train.py#L452-L487), [`checkpoint_ready`](../src/train.py#L490-L508), [`ensure_checkpoint`](../src/train.py#L511-L527), and [`list_checkpoints`](../src/train.py#L549-L621)
 
 Experimenting with LLMs is way more fun when you don't accidentally overwrite yesterday's best run or wait for unchanged steps to redo work. Everything Chat Shakespeare saves lives cleanly under `data/`:
 
@@ -414,22 +419,24 @@ data/
 ├── tokens/
 │   ├── bpe-1024/                          # train.safetensors, val.safetensors, tokenizer.json, meta.json
 │   ├── char/                              # Separate folder per tokenizer (never clobbers bpe!)
-│   └── gpt2/
+│   ├── gpt2/
+│   └── <corpus_id>/<tokenizer>/           # Isolated tokens for --text-file corpora
 └── checkpoints/
     └── scratch-modern-bpe1024-6l384d-b256-<12-char-sha256>/
         ├── model.safetensors              # Safe, unwrapped model weights
-        └── config.json                    # Portable hyperparameters, fingerprint, and final losses
+        └── config.json                    # Portable config, fingerprint, losses (+ val_bpb), & history
 ```
 
-- **Fingerprinted runs**: [`TrainConfig.fingerprint()`](../src/hyperparameters.py#L396-L440) hashes every training-relevant hyperparameter (architecture, tokenizer, block size, learning rate, batch size, seed, etc.) into a deterministic SHA-256 digest while ignoring non-training knobs like `log_iters`, `eval_iters`, `compile`, and `data_path`. Change a hyperparameter and you automatically get a fresh folder; re-run the same config and [`ensure_checkpoint()`](../src/train.py#L482-L497) skips straight to the cached checkpoint!
-- **Integrity checks & portability**: [`checkpoint_ready()`](../src/train.py#L461-L479) verifies that `model.safetensors` has valid headers and a matching fingerprint before trusting the cache. [`TrainConfig.to_dict()`](../src/hyperparameters.py#L478-L482) omits machine-local `data_path` when writing `config.json`, so you can copy any checkpoint folder to another machine and [`load_checkpoint()`](../src/train.py#L203-L233) still knows where to find `data/`.
+- **Fingerprinted runs**: [`TrainConfig.fingerprint()`](../src/hyperparameters.py#L432-L478) hashes every training-relevant hyperparameter (architecture, tokenizer, corpus ID, block size, learning rate, batch size, seed, etc.) into a deterministic SHA-256 digest while ignoring non-training knobs like `log_iters`, `eval_iters`, `compile`, and `data_path`. Change a hyperparameter and you automatically get a fresh folder; re-run the same config and [`ensure_checkpoint()`](../src/train.py#L511-L527) skips straight to the cached checkpoint!
+- **Integrity checks & portability**: [`checkpoint_ready()`](../src/train.py#L490-L508) verifies that `model.safetensors` has valid headers and a matching fingerprint before trusting the cache. [`TrainConfig.to_dict()`](../src/hyperparameters.py#L519-L527) omits machine-local `data_path` and `text_file` paths when writing `config.json`, so you can copy any checkpoint folder to another machine and [`load_checkpoint()`](../src/train.py#L204-L234) still knows where to find `data/`.
+- **Local leaderboard**: [`list_checkpoints()`](../src/train.py#L549-L621) scans `data/checkpoints/` (also exposed via `python src/sample.py --list` and the marimo studio) and ranks runs by `val_bpb` (falling back to `val_loss`).
 - **Force a rebuild**: pass `--overwrite` on the CLI (or flip `overwrite_tokens = True` / `overwrite_training = True` in [`main.py`](../main.py)) whenever you want to re-run from scratch for the exact same config.
 
 ---
 
 ## Step 5: Sampling (Generating New Shakespeare)
 
-> **Code:** [`src/sample.py`](../src/sample.py) and [`GPT.generate`](../src/model.py#L464-L536)
+> **Code:** [`src/sample.py`](../src/sample.py), [`GPT.generate_stream`](../src/model.py#L588-L674), [`GPT.generate`](../src/model.py#L677-L705), and [`GPT.inspect`](../src/model.py#L708-L753)
 
 Once weights are saved in `data/checkpoints/<run>/model.safetensors`, generating text is an **autoregressive loop** — the model writes one token at a time and feeds its own output back in as the next input:
 
@@ -441,20 +448,23 @@ Prompt:  "\nROMEO:"
   ... repeats max_new_tokens times!
 ```
 
-### Key Details Inside `GPT.generate` and `sample`
-1. **Evaluation Mode, Autocast & Batched Sampling**: [`sample()`](../src/sample.py#L37-L98) switches to `model.eval()` (disabling dropout, then restoring training mode afterward if needed), wraps generation in `torch.no_grad()` plus `bf16`/`fp16` autocast on GPU/MPS, and expands the prompt across `num_samples` rows so multiple scenes generate **in parallel** in a single pass.
-2. **KV Cache (Prefill + Fast Decode) & Sliding Window**: Without caching, generating token #200 would re-process all 199 earlier tokens from scratch! [`KVCache`](../src/model.py#L107-L142) pre-allocates per-layer Key and Value buffers:
+### Key Details Inside `GPT.generate_stream`, `sample`, and `GPT.inspect`
+1. **Evaluation Mode, Autocast, Streaming & Batched Sampling**: [`sample()`](../src/sample.py#L161-L222) switches to `model.eval()`, wraps generation in `torch.no_grad()` plus `bf16`/`fp16` autocast on GPU/MPS, and supports both live single-sequence streaming via [`sample_stream()`](../src/sample.py#L106-L158) (which buffers multi-byte UTF-8 sequences across partial BPE byte tokens so characters never tear mid-stream) and parallel batched generation (`num_samples > 1`). Run `uv run python src/sample.py --interactive` for a fast multi-prompt REPL, or pass `--stop-on-eot` to halt when `<|endoftext|>` is emitted.
+2. **KV Cache (Prefill + Fast Decode) & Sliding Window**: Without caching, generating token #200 would re-process all 199 earlier tokens from scratch! [`KVCache`](../src/model.py#L109-L144) pre-allocates per-layer Key and Value buffers:
    - **Prefill**: processes your prompt once (`pos_offset=0`) to populate the cache.
    - **Decode**: each subsequent step only feeds the **single newest token** (`T = 1`) at `pos_offset = cache_len`, appending its K/V to the buffers instead of recomputing history.
    - **Sliding window**: once generated text reaches `block_size`, the cache cleanly keeps the most recent `max(block_size // 2, 1)` tokens and re-prefills at `pos_offset=0`, letting you generate arbitrarily long scenes past `block_size`.
-3. **Vocab Padding Mask (`valid_vocab_size`)**: When a model's embedding table is padded up to a clean multiple of 64 for GPU/SIMD speed (e.g., `65 → 128` for char or `50,257 → 50,304` for GPT-2), logits at padded indices are masked to `-inf` so they can never be sampled.
-4. **Temperature (`temperature`, default `0.95`)**: Before softmax, we cast the last-token logits to `float32` for numerical precision and divide by `temperature`:
+3. **Vocab Padding Mask (`valid_vocab_size`)**: When a model's embedding table is padded up to a clean multiple of 64 for GPU/SIMD speed (e.g., `65 → 128` for char or `50,257 → 50,304` for GPT-2), logits at padded indices are masked to `-inf` in [`_filter_logits()`](../src/model.py#L323-L366) so they can never be sampled.
+4. **Temperature (`temperature`, default `0.95`)**:
+   - **`0.0` (Greedy decoding)**: always picks the single highest-scoring token (`argmax`) deterministically.
    - **Low (`0.2`–`0.5`)**: exaggerates differences between scores → confident, conservative, sometimes repetitive.
    - **`1.0`**: samples from the exact learned probabilities.
    - **High (`1.3`–`2.0`)**: flattens probabilities → wilder, more surprising, eventually chaotic gibberish.
-5. **Top-k Filtering (`top_k`, default `200`)**: Keeps only the `k` highest-scoring valid tokens and sets every other token's logit to `-inf` (probability `0`). This cuts off the "long tail" of bizarre tokens while preserving variety among good candidates.
-   *(Tip: try setting `top_k=5` or `top_k=10` to feel its effect directly, or `top_k=None` to sample from the full vocabulary!)*
-6. **Multinomial Sampling (`torch.multinomial`)**: Rolls a weighted die according to the final probabilities rather than always picking the single top token, so every run creates a unique scene.
+5. **Top-k (`top_k`, default `200`) & Top-p / Nucleus Filtering (`top_p`, optional)**:
+   - **`top_k`**: keeps only the `k` highest-scoring valid tokens (`0` in the CLI/sliders disables it).
+   - **`top_p`** (e.g., `0.9`): keeps the smallest set of top-ranked tokens whose cumulative probability reaches `top_p`, dynamically widening choices when the model is uncertain and narrowing when it is confident.
+6. **Multinomial Sampling & Seed (`seed`)**: Rolls a weighted die (`torch.multinomial`) according to the final probabilities (or pass `seed=42` / `--seed 42` for reproducible generation).
+7. **Live Model X-Ray (`GPT.inspect`)**: In [`main.py`](../main.py), [`GPT.inspect()`](../src/model.py#L708-L753) runs a single forward pass to display colored token chips, post-filter next-token probability bars, and per-layer/per-head causal attention heatmaps ([`src/visualize.py`](../src/visualize.py)).
 
 ---
 
@@ -491,7 +501,7 @@ Before diving into each upgrade, here is how Chat Shakespeare compares side-by-s
 At its core, pretraining a frontier model like Gemini 4 runs the exact same next-token cross-entropy loss as [`src/train.py`](../src/train.py) — just scaled up dramatically in four ways:
 
 - **Curated, Trillion-Token Datasets**: Instead of one 1.1 MB play collection, frontier teams assemble trillions of tokens from web pages, books, scientific papers, math derivations, and source code across hundreds of languages. Huge engineering effort goes into **filtering, deduplication, and data mixing** — because cleaner, more diverse data often matters more than raw size.
-- **Distributed Parallelism Across Thousands of Chips**: Chat Shakespeare uses [`build_accelerator()`](../src/train.py#L53-L85) for **Data Parallelism** (each GPU holds a full copy of the model and processes a different batch). Frontier models are far too big for one chip, so training combines Data Parallelism with **Tensor Parallelism** (splitting single matrix multiplications across chips), **Pipeline Parallelism** (placing different layers on different chips), and **FSDP / ZeRO** (sharding weights and optimizer states across the cluster).
+- **Distributed Parallelism Across Thousands of Chips**: Chat Shakespeare uses [`build_accelerator()`](../src/train.py#L54-L86) for **Data Parallelism** (each GPU holds a full copy of the model and processes a different batch). Frontier models are far too big for one chip, so training combines Data Parallelism with **Tensor Parallelism** (splitting single matrix multiplications across chips), **Pipeline Parallelism** (placing different layers on different chips), and **FSDP / ZeRO** (sharding weights and optimizer states across the cluster).
 - **Mid-Training & Million-Token Context Windows**: Training every step at 1,000,000 tokens from day one would be painfully slow. Instead, models typically pretrain first on shorter chunks (e.g., 4k–32k tokens) and then run a **long-context extension** phase — adjusting RoPE frequencies and feeding long repositories, documents, and videos so the model learns to track details across up to a million tokens at once.
 - **Native Multimodality**: In Step 1, [`src/tokenizer.py`](../src/tokenizer.py) turned text into integer token IDs. Frontier models like Gemini 4 generalize that idea so **images, audio clips, video frames, and documents are all converted into tokens** inside the exact same Transformer. Rather than stitching a separate vision model onto a text model afterward, the network learns text, vision, and audio together in one shared representation space.
 
@@ -528,7 +538,7 @@ First, give yourself credit: Chat Shakespeare's default `arch="modern"` in [`src
 When scaling up to frontier models like Gemini 4, researchers layer on several newer architectural upgrades to boost intelligence without letting memory or latency explode:
 
 - **Sparse Mixture-of-Experts (MoE)**: In Chat Shakespeare, every token passes through the exact same MLP weights in every layer — a **dense** Transformer. Making a dense model 10× bigger usually makes it ~10× slower. **Sparse MoE** (used in flagship Gemini 4 models) replaces each block's single MLP with a pool of many specialized "expert" MLPs plus a tiny **router** network. For each token, the router activates only a small handful of experts. The model gains massive total knowledge capacity while keeping active compute per token fast and practical.
-- **Memory-Efficient Attention (`GQA` and `MLA`)**: Recall from Step 5 that [`KVCache`](../src/model.py#L107-L142) stores past Key and Value vectors for every attention head. At a million tokens of context, a naive KV cache can consume tens of gigabytes of memory per user!
+- **Memory-Efficient Attention (`GQA` and `MLA`)**: Recall from Step 5 that [`KVCache`](../src/model.py#L109-L144) stores past Key and Value vectors for every attention head. At a million tokens of context, a naive KV cache can consume tens of gigabytes of memory per user!
   - **Grouped-Query Attention (GQA)** lets groups of Query heads share a smaller number of Key and Value heads, dramatically shrinking the KV cache with almost no quality loss.
   - **Multi-Head Latent Attention (MLA)** goes even further by compressing Keys and Values into a compact shared latent vector before caching them.
 - **Long-Context & Hybrid Architectures (Sliding Window & State Space Models)**: Standard causal self-attention compares every token to every earlier token, so compute grows quadratically (`O(T²)`) with sequence length. Newer architectures sidestep this bottleneck by **alternating local sliding-window attention** (each token only attends to nearby neighbors) with periodic **global attention** layers — or by mixing Transformer attention blocks with linear-time recurrent layers such as **State Space Models (SSMs)** (like Mamba) and linear-attention variants that process long sequences in `O(T)` time.
@@ -571,12 +581,13 @@ uv run marimo edit main.py
 In the first cell of [`main.py`](../main.py), try `config = TrainConfig.auto(max_iters=10)`, then `200`, then `1000`+ — marimo will train, load, and print a fresh sample each time. *(Prefer the CLI? Run `uv run python src/train.py --max-iters 10` to train and cache a checkpoint, then point `main.py` at the same config to sample.)*
 - **What to watch:** At step 0, loss starts near $\ln(1024) \approx 6.93$ (or $\ln(128) \approx 4.85$ with `--tokenizer char`, since char's 65 symbols are padded to 128 in the model) and output is gibberish. Within a couple hundred steps, spaces, line breaks, and speaker prefixes (`KING:`, `FIRST CITIZEN:`) appear first. Coherent phrases and dramatic cadence emerge later!
 
-### Experiment 2: Feel Temperature and Top-k (No Retraining Needed!)
-In the sampling cell of [`main.py`](../main.py), keep your already-loaded in-memory checkpoint and try:
-- `SampleConfig(start="ROMEO:\n", temperature=0.3, top_k=10)` — focused, safe, slightly repetitive.
-- `SampleConfig(start="ROMEO:\n", temperature=0.95, top_k=40)` — natural balance.
-- `SampleConfig(start="ROMEO:\n", temperature=1.8, top_k=None)` — chaotic nonsense!
-- *(Bonus: set `num_samples=3` to generate three different scenes in parallel in one batched pass!)*
+### Experiment 2: Feel Temperature, Top-k, and Top-p Live (No Retraining Needed!)
+In the interactive playground of [`main.py`](../main.py), keep your already-loaded checkpoint and drag the sliders while watching the **X-Ray** tab's next-token probability bars reshape in real time (or try via CLI `uv run python src/sample.py`):
+- `temperature=0.0` — deterministic greedy (`argmax`), picks the single highest-probability token every step.
+- `temperature=0.3, top_k=10` — focused, safe, slightly repetitive.
+- `temperature=0.95, top_p=0.9` — natural nucleus-sampled balance.
+- `temperature=1.8, top_k=0` — chaotic nonsense!
+- *(Bonus: pass `--seed 42` or toggle **Lock seed** to compare decoding knobs on the exact same random draws!)*
 
 ### Experiment 3: Trigger Overfitting (and Catch It with Early Stopping)
 In `TrainConfig.auto(...)`, set `dropout=0.0` and `weight_decay=0.0`, and train for a few thousand steps.
@@ -588,8 +599,8 @@ Compare `TrainConfig.auto(block_size=16)` vs. `TrainConfig.auto(block_size=256)`
 
 ### Experiment 5: Open the Artifacts on Disk
 After running once, inspect the plain JSON files created in `data/`:
-- `data/tokens/bpe-1024/meta.json` and `tokenizer.json` — see the learned BPE vocabulary and merges (or `data/tokens/char/meta.json` when using `--tokenizer char`).
-- `data/checkpoints/<run>/config.json` — see portable hyperparameters (no machine-local paths), cache fingerprint, and final train/val losses saved alongside `model.safetensors`.
+- `data/tokens/bpe-1024/meta.json` and `tokenizer.json` — see the learned BPE vocabulary, corpus byte/token counts, and merges (or `data/tokens/<corpus_id>/...` when training with `--text-file`).
+- `data/checkpoints/<run>/config.json` — see portable hyperparameters (no machine-local paths), cache fingerprint, final train/val losses + `val_bpb`, parameter count, and step-by-step `history`.
 
 ### Experiment 6: Fine-Tune Real Pretrained GPT-2 on Shakespeare
 Instead of starting from random weights, start from OpenAI's 124M-parameter GPT-2 and fine-tune it on Shakespeare (Chat Shakespeare automatically switches to `arch="gpt2"` and the `tiktoken` GPT-2 tokenizer):
@@ -606,24 +617,26 @@ Want to read the entire implementation top to bottom? Here is the gentlest order
 
 | Order | File | Lines | What You'll Learn |
 | :---: | :--- | ---: | :--- |
-| 1 | [`src/hyperparameters.py`](../src/hyperparameters.py) | 567 | Shared constants, presets, validation, atomic I/O, `arch` inference, and cache fingerprinting |
-| 2 | [`src/tokenizer.py`](../src/tokenizer.py) | 263 | Pinned Tiny Shakespeare download, custom BPE / char / GPT-2 encoding, `safetensors` + JSON cache |
-| 3 | [`src/model.py`](../src/model.py) | 536 | Both `modern` (`RMSNorm`/RoPE/QK-Norm/`ReLU²`) and `gpt2` architectures, `KVCache`, `generate`, `from_pretrained` |
-| 4 | [`src/train.py`](../src/train.py) | 560 | Unified `TokenBatcher`, cosine LR schedule, `Accelerate` loop, early stopping, portable checkpointing, CLI |
-| 5 | [`src/sample.py`](../src/sample.py) | 98 | Loading a saved checkpoint and batched mixed-precision sampling with vocab masking |
-| 6 | [`main.py`](../main.py) | 53 | Interactive 5-cell marimo notebook wiring config, tokenization, training, loading, and sampling |
-| 7 | [`tests/test_pipeline.py`](../tests/test_pipeline.py) | 580 | Unit and E2E tests covering tokenizers, presets, validation, KV cache, caching, CLI, and MPS |
+| 1 | [`src/hyperparameters.py`](../src/hyperparameters.py) | 619 | Shared constants, presets, validation, atomic I/O, `corpus_id` hashing, and cache fingerprinting |
+| 2 | [`src/tokenizer.py`](../src/tokenizer.py) | 411 | Tiny Shakespeare & `--text-file` loading, BPE / char / GPT-2 encoding, BPB metric, and `safetensors` cache |
+| 3 | [`src/model.py`](../src/model.py) | 753 | `modern` & `gpt2` blocks, `KVCache`, streaming/top-p/greedy generation, `inspect`, and `from_pretrained` |
+| 4 | [`src/train.py`](../src/train.py) | 692 | Unified `TokenBatcher`, cosine LR, `Accelerate` loop, BPB & history logging, leaderboard, and CLI |
+| 5 | [`src/sample.py`](../src/sample.py) | 408 | Checkpoint loading, UTF-8-safe streaming, interactive REPL, leaderboard `--list`, and sampling CLI |
+| 6 | [`src/visualize.py`](../src/visualize.py) | 268 | Altair loss curves, next-token probability bars, attention heatmaps, leaderboard table, and token chips |
+| 7 | [`main.py`](../main.py) | 496 | Reactive marimo studio wiring training, checkpoint picker, loss curves, playground, and X-Ray |
+| 8 | [`tests/test_pipeline.py`](../tests/test_pipeline.py) | 1,024 | Unit and E2E tests covering tokenizers, custom text, BPB, streaming, inspection, charts, CLI, and MPS |
 
 ---
 
 ## Hyperparameter Cheat Sheet
 
-Quick reference for the main fields in [`TrainConfig`](../src/hyperparameters.py#L250-L283) and [`SampleConfig`](../src/sample.py#L17-L22):
+Quick reference for the main fields in [`TrainConfig`](../src/hyperparameters.py#L271-L306) and [`SampleConfig`](../src/sample.py#L26-L36):
 
 | Parameter | Plain-English Meaning | Effect of Increasing / Changing It |
 | :--- | :--- | :--- |
 | `arch` | Block design (`modern` default vs. `gpt2`) | `modern` uses RoPE, `RMSNorm`, QK-Norm, `ReLU²`; `gpt2` matches OpenAI GPT-2 |
 | `init_from` | Where weights start (`scratch`, `gpt2`..`gpt2-xl`, or checkpoint path) | Pretrained GPT-2 auto-selects `arch="gpt2"` and `tokenizer="gpt2"` |
+| `text_file` / `corpus_id` | Local UTF-8 `.txt` path & content-hashed ID (`TrainConfig`) | Trains on custom text under `data/tokens/<corpus_id>/` without touching Tiny Shakespeare |
 | `tokenizer` / `bpe_vocab_size` | Tokenizer kind (`bpe`, `char`, `gpt2`) & BPE target vocab (`>= 257`) | Larger BPE vocab shortens sequences; `char` is great for inspecting letter-by-letter learning |
 | `n_layer` | Number of stacked Transformer blocks | Deeper reasoning capacity; slower & uses more memory |
 | `n_head` | Number of parallel attention heads per block | More specialized attention patterns (`n_embd % n_head == 0`; even `head_dim` required in `modern` for RoPE) |
@@ -644,5 +657,7 @@ Quick reference for the main fields in [`TrainConfig`](../src/hyperparameters.py
 | `compile` / `compile_mode` | `torch.compile` toggle & Inductor mode | CUDA defaults to `reduce-overhead` (CUDA Graphs) |
 | `seed` | Random seed (`42` default, or `None`) | Makes weight init and `TokenBatcher` sampling reproducible |
 | `start` / `num_samples` / `max_new_tokens` | Prompt, parallel batch count, & output length (`SampleConfig`) | Controls what prompt seeds generation, how many scenes run in parallel, and how long they run |
-| `temperature` | Creativity dial during generation (`SampleConfig`) | Lower = safer/repetitive; higher = diverse/chaotic |
-| `top_k` | Keep only the top `k` most likely next tokens (`SampleConfig`) | Lower = fewer weird tokens; `None` = sample from full vocabulary |
+| `temperature` | Creativity dial during generation (`SampleConfig`) | `0.0` = deterministic greedy; lower = safer/repetitive; higher = diverse/chaotic |
+| `top_k` | Keep only the top `k` most likely next tokens (`SampleConfig`) | Lower = fewer weird tokens; `None` (`0` in CLI/UI) = disable top-k filtering |
+| `top_p` | Keep smallest token set summing to `top_p` (`SampleConfig`) | Nucleus sampling (`0 < top_p <= 1.0`, e.g. `0.9`); `None` = disabled |
+| `seed` / `stop_on_eot` / `stream` | Generation RNG seed, EOT stop toggle, & live streaming (`SampleConfig`) | Makes generation reproducible, stops on `<\|endoftext\|>`, and prints tokens live |
