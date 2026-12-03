@@ -18,8 +18,8 @@ from accelerate.utils import (
     TorchDynamoPlugin,
     set_seed,
 )
-from safetensors import SafetensorError, safe_open
-from safetensors.torch import load_model
+from safetensors import safe_open
+from safetensors.torch import load_model, save_model
 
 from hyperparameters import (
     GPT2_VOCAB_SIZE,
@@ -30,6 +30,8 @@ from hyperparameters import (
     VALID_TOKENIZERS,
     VOCAB_ALIGN,
     TrainConfig,
+    as_float,
+    atomic_path,
     infer_arch_from_weights,
     is_int,
     pad_vocab_size,
@@ -218,10 +220,13 @@ def load_checkpoint(
     if arch is None:
         raise ValueError(f"Invalid safetensors weights in {checkpoint_dir}")
     saved["arch"] = arch
-    if "data_path" not in saved and checkpoint_dir.parent.name == "checkpoints":
-        saved["data_path"] = checkpoint_dir.parent.parent
+    trusted_data_path = (
+        checkpoint_dir.parent.parent
+        if checkpoint_dir.parent.name == "checkpoints"
+        else None
+    )
 
-    cfg = TrainConfig.from_dict(saved)
+    cfg = TrainConfig.from_dict(saved, data_path=trusted_data_path)
     if dropout is not None:
         cfg.dropout = dropout
     model = GPT(GPTConfig(**cfg.model_kwargs()))
@@ -377,7 +382,7 @@ def train(
                 model,
                 {"train": train_source, "val": val_source},
             )
-            val_bpb = compute_bpb(losses["val"], config.meta_path, config.val_path)
+            val_bpb = compute_bpb(losses["val"], config.meta_path)
             if val_bpb is not None:
                 losses["val_bpb"] = val_bpb
             bpb_msg = f", val bpb {val_bpb:.3f}" if val_bpb is not None else ""
@@ -458,18 +463,15 @@ def save_checkpoint(
     history: list[dict[str, float | int]] | None = None,
     extra_meta: dict[str, Any] | None = None,
 ) -> Path:
-    """Save unwrapped safetensors weights and atomic JSON config via Accelerate."""
+    """Save unwrapped safetensors weights and JSON config atomically on rank 0."""
     target_dir = (
         Path(checkpoint_dir) if checkpoint_dir is not None else config.checkpoint_dir
     )
     unwrapped = accelerator.unwrap_model(model, keep_torch_compile=False)
     accelerator.wait_for_everyone()
     if accelerator.is_main_process:
-        target_dir.mkdir(parents=True, exist_ok=True)
-    accelerator.wait_for_everyone()
-    accelerator.save_model(unwrapped, target_dir, safe_serialization=True)
-    accelerator.wait_for_everyone()
-    if accelerator.is_main_process:
+        with atomic_path(target_dir / "model.safetensors") as tmp:
+            save_model(unwrapped, str(tmp))
         num_params = (
             unwrapped.get_num_params()
             if isinstance(unwrapped, GPT)
@@ -500,15 +502,9 @@ def checkpoint_ready(
     )
     keys = read_safetensors_keys(target_dir / "model.safetensors")
     saved = read_json(target_dir / "config.json")
-    if not keys or saved is None:
-        return False
-    saved_fp = saved.get("fingerprint")
-    if isinstance(saved_fp, str):
-        return saved_fp == config.fingerprint()
-    try:
-        return TrainConfig.from_dict(saved).fingerprint() == config.fingerprint()
-    except TypeError, ValueError:
-        return False
+    return bool(
+        keys and saved is not None and saved.get("fingerprint") == config.fingerprint()
+    )
 
 
 def ensure_checkpoint(
@@ -528,25 +524,6 @@ def ensure_checkpoint(
     history: list[dict[str, float | int]] = []
     acc, model, losses = train(config, accelerator=accelerator, history=history)
     return save_checkpoint(config, acc, model, losses, history=history)
-
-
-def _count_safetensors_params(weights_file: Path, arch: str) -> int | None:
-    try:
-        with safe_open(str(weights_file), framework="pt", device="cpu") as f:
-            total = 0
-            for key in list(f.keys()):
-                if arch == "gpt2" and key.endswith(".wpe.weight"):
-                    continue
-                total += math.prod(f.get_slice(key).get_shape())
-            return total
-    except OSError, SafetensorError:
-        return None
-
-
-def _as_float(value: object) -> float | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
-    return None
 
 
 def _leaderboard_sort_key(row: dict[str, Any]) -> tuple[Any, ...]:
@@ -596,7 +573,7 @@ def list_checkpoints(data_path: Path) -> list[dict[str, Any]]:
             continue
         try:
             cfg = TrainConfig.from_dict(
-                {**saved, "arch": arch, "data_path": Path(data_path)}
+                {**saved, "arch": arch}, data_path=Path(data_path)
             )
         except TypeError, ValueError:
             continue
@@ -605,21 +582,17 @@ def list_checkpoints(data_path: Path) -> list[dict[str, Any]]:
         stage = raw_stage if isinstance(raw_stage, str) and raw_stage else "pretrain"
         losses = saved.get("losses")
         loss_map = losses if isinstance(losses, dict) else {}
-        train_loss = _as_float(loss_map.get("train"))
-        val_loss = _as_float(loss_map.get("val"))
-        val_bpb = _as_float(loss_map.get("val_bpb"))
+        train_loss = as_float(loss_map.get("train"))
+        val_loss = as_float(loss_map.get("val"))
+        val_bpb = as_float(loss_map.get("val_bpb"))
         if stage == "pretrain" and val_bpb is None and val_loss is not None:
-            val_bpb = compute_bpb(val_loss, cfg.meta_path, cfg.val_path)
+            val_bpb = compute_bpb(val_loss, cfg.meta_path)
 
         metrics = saved.get("metrics")
         metric_map = metrics if isinstance(metrics, dict) else {}
 
         num_params = saved.get("num_params")
-        resolved_params = (
-            num_params
-            if is_int(num_params)
-            else _count_safetensors_params(weights_file, cfg.arch)
-        )
+        resolved_params = num_params if is_int(num_params) else None
         history = saved.get("history")
 
         entries.append(
@@ -644,11 +617,11 @@ def list_checkpoints(data_path: Path) -> list[dict[str, Any]]:
                 "train_loss": train_loss,
                 "val_loss": val_loss,
                 "val_bpb": val_bpb,
-                "reward": _as_float(metric_map.get("reward")),
-                "clean_stop_rate": _as_float(metric_map.get("clean_stop_rate")),
-                "no_leak_rate": _as_float(metric_map.get("no_leak_rate")),
-                "two_line_rate": _as_float(metric_map.get("two_line_rate")),
-                "rhyme_rate": _as_float(metric_map.get("rhyme_rate")),
+                "reward": as_float(metric_map.get("reward")),
+                "clean_stop_rate": as_float(metric_map.get("clean_stop_rate")),
+                "no_leak_rate": as_float(metric_map.get("no_leak_rate")),
+                "two_line_rate": as_float(metric_map.get("two_line_rate")),
+                "rhyme_rate": as_float(metric_map.get("rhyme_rate")),
                 "has_history": isinstance(history, list) and len(history) > 0,
             }
         )

@@ -11,7 +11,6 @@ from typing import Any
 import tiktoken
 import torch
 from huggingface_hub import hf_hub_download
-from safetensors import SafetensorError, safe_open
 from safetensors.torch import save_file
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
@@ -355,52 +354,18 @@ def get_eot_token_id(meta_path: Path | None = None) -> int | None:
     raise ValueError(f"Unsupported tokenizer {tok_kind!r} in {meta_path}")
 
 
-def compute_bpb(
-    val_loss: float,
-    meta_path: Path | None,
-    val_path: Path | None = None,
-) -> float | None:
+def compute_bpb(val_loss: float, meta_path: Path | None) -> float | None:
     """Convert mean cross-entropy val loss (nats/token) into bits-per-byte (BPB)."""
-    if not math.isfinite(val_loss):
+    if not math.isfinite(val_loss) or meta_path is None:
         return None
-    meta = read_json(meta_path) if meta_path is not None else None
-    if meta is not None:
-        val_bytes = meta.get("val_bytes")
-        val_tokens = meta.get("val_tokens")
-        if (
-            is_int(val_bytes)
-            and is_int(val_tokens)
-            and val_bytes > 0
-            and val_tokens > 0
-        ):
-            return (val_loss / math.log(2.0)) * (val_tokens / val_bytes)
-
-    if val_path is None or not val_path.is_file():
+    meta = read_json(meta_path)
+    if meta is None:
         return None
-    if meta_path is not None and meta is None:
-        return None
-    try:
-        with safe_open(str(val_path), framework="pt", device="cpu") as f:
-            if "val" not in set(f.keys()):
-                return None
-            val_tensor = f.get_tensor("val")
-    except OSError, SafetensorError:
-        return None
-    n_tokens = int(val_tensor.numel())
-    if n_tokens <= 0 or n_tokens > 2_000_000:
-        return None
-    try:
-        _, _, decode = load_tokenizer(meta_path)
-        eot_id = get_eot_token_id(meta_path)
-    except OSError, ValueError:
-        return None
-    ids = val_tensor.tolist()
-    if eot_id is not None:
-        ids = [tid for tid in ids if tid != eot_id]
-    n_bytes = len(decode(ids).encode("utf-8"))
-    if n_bytes <= 0:
-        return None
-    return (val_loss / math.log(2.0)) * (n_tokens / n_bytes)
+    val_bytes = meta.get("val_bytes")
+    val_tokens = meta.get("val_tokens")
+    if is_int(val_bytes) and is_int(val_tokens) and val_bytes > 0 and val_tokens > 0:
+        return (val_loss / math.log(2.0)) * (val_tokens / val_bytes)
+    return None
 
 
 def tokenize_pieces(text: str, meta_path: Path | None = None) -> list[tuple[int, str]]:

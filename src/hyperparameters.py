@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -58,8 +59,18 @@ _GPU_PRESET: dict[str, Any] = {
 }
 
 
+_UNTRUSTED_PATH_FIELDS = frozenset({"data_path", "text_file"})
+
+
 def is_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def as_float(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        val = float(value)
+        return val if math.isfinite(val) else None
+    return None
 
 
 def pad_vocab_size(vocab_size: int, multiple: int = VOCAB_ALIGN) -> int:
@@ -71,13 +82,10 @@ def pad_vocab_size(vocab_size: int, multiple: int = VOCAB_ALIGN) -> int:
 
 def read_json(path: Path) -> dict[str, Any] | None:
     """Read a JSON object, returning None if missing, unreadable, or non-dict."""
-    if not path.is_file():
-        return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except OSError, json.JSONDecodeError:
+        return read_json_dict(path)
+    except OSError, TypeError, ValueError:
         return None
-    return data if isinstance(data, dict) else None
 
 
 def read_json_dict(path: Path) -> dict[str, Any]:
@@ -86,6 +94,14 @@ def read_json_dict(path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise TypeError(f"Expected JSON object in {path}, got {type(data).__name__}")
     return data
+
+
+def hash_payload(payload: dict[str, Any]) -> str:
+    """Return SHA-256 hex digest of a strict canonical JSON payload."""
+    encoded = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 @contextmanager
@@ -106,9 +122,10 @@ def atomic_path(path: Path) -> Generator[Path]:
 
 
 def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    """Atomically write a JSON object to disk."""
+    """Atomically write a strict JSON object to disk."""
+    text = json.dumps(payload, indent=2, allow_nan=False)
     with atomic_path(path) as tmp:
-        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.write_text(text, encoding="utf-8")
 
 
 def read_safetensors_keys(weights_file: Path) -> set[str] | None:
@@ -472,10 +489,7 @@ class TrainConfig:
                     if int(self.vocab_size) >= GPT2_VOCAB_SIZE
                     else DEFAULT_GPT2_VOCAB_SIZE
                 )
-        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
-        )
-        return hashlib.sha256(encoded).hexdigest()
+        return hash_payload(payload)
 
     @property
     def checkpoint_name(self) -> str:
@@ -527,11 +541,13 @@ class TrainConfig:
         return out
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> TrainConfig:
-        valid_fields = {f.name for f in fields(cls)}
+    def from_dict(
+        cls, data: dict[str, Any], *, data_path: Path | None = None
+    ) -> TrainConfig:
+        valid_fields = {f.name for f in fields(cls)} - _UNTRUSTED_PATH_FIELDS
         filtered = {k: v for k, v in data.items() if k in valid_fields}
-        if "arch" not in filtered:
-            filtered["arch"] = "gpt2"
+        if data_path is not None:
+            filtered["data_path"] = Path(data_path)
         if "tokenizer" not in filtered:
             filtered["tokenizer"] = _infer_tokenizer_from_config(filtered)
         if (

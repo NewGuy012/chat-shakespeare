@@ -17,7 +17,7 @@ from safetensors.torch import save_file, save_model
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from hyperparameters import GPT2_VOCAB_SIZE, TrainConfig
+from hyperparameters import GPT2_VOCAB_SIZE, TrainConfig, write_json_atomic
 from model import GPT, Block, GPTConfig, KVCache, RMSNorm
 from rl import (
     RLConfig,
@@ -712,24 +712,23 @@ class PipelineTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     TrainConfig.from_dict({"corpus_id": bad_id})
 
-            # BPB math & legacy meta.json fallback (missing val_bytes/val_tokens).
+            # Untrusted config.json cannot inject host paths or NaN values.
+            injected = TrainConfig.from_dict(
+                {"data_path": "/etc", "text_file": "/etc/passwd"},
+                data_path=Path(tmp),
+            )
+            self.assertEqual(injected.data_path, Path(tmp))
+            self.assertIsNone(injected.text_file)
+            with self.assertRaises(ValueError):
+                write_json_atomic(Path(tmp) / "nan.json", {"val": float("nan")})
+
+            # BPB math & tokenizer piece inspection.
             meta = json.loads(cfg.meta_path.read_text(encoding="utf-8"))
             expected_bpb = (4.0 / math.log(2.0)) * (
                 meta["val_tokens"] / meta["val_bytes"]
             )
             self.assertAlmostEqual(
-                compute_bpb(4.0, cfg.meta_path, cfg.val_path) or 0.0,
-                expected_bpb,
-                places=6,
-            )
-            legacy_meta = {
-                k: v
-                for k, v in meta.items()
-                if k not in {"val_bytes", "val_tokens", "eot_token_id"}
-            }
-            cfg.meta_path.write_text(json.dumps(legacy_meta), encoding="utf-8")
-            self.assertAlmostEqual(
-                compute_bpb(4.0, cfg.meta_path, cfg.val_path) or 0.0,
+                compute_bpb(4.0, cfg.meta_path) or 0.0,
                 expected_bpb,
                 places=6,
             )

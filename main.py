@@ -5,6 +5,7 @@ app = marimo.App(width="full", sql_output="native")
 
 with app.setup:
     import contextlib
+    import html
     import io
     import time
     from contextlib import nullcontext
@@ -162,9 +163,7 @@ def _(ckpt_picker, config):
             and isinstance(val_loss, (int, float))
             and not isinstance(val_loss, bool)
         ):
-            val_bpb = compute_bpb(
-                float(val_loss), active_cfg.meta_path, active_cfg.val_path
-            )
+            val_bpb = compute_bpb(float(val_loss), active_cfg.meta_path)
         _stat_mid_a = mo.stat(
             value=_fmt_num(val_loss, ".4f"),
             label="Val Loss",
@@ -498,10 +497,15 @@ def _(
             if _n_new is not None and _elapsed > 0
             else f"*Generated in `{_elapsed:.2f}s`*"
         )
+        _escaped = html.escape(str(gen_result["text"]))
         _generate_tab = mo.vstack(
             [
                 mo.md(_timing_line),
-                mo.md(f"```text\n{gen_result['text']}\n```"),
+                mo.Html(
+                    f'<pre style="white-space: pre-wrap; margin: 0; padding: 12px; '
+                    f"border-radius: 8px; border: 1px solid rgba(128,128,128,0.25); "
+                    f'font-family: var(--monospace-font, ui-monospace, monospace);">{_escaped}</pre>'
+                ),
             ]
         )
 
