@@ -19,6 +19,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from hyperparameters import GPT2_VOCAB_SIZE, TrainConfig
 from model import GPT, Block, GPTConfig, KVCache, RMSNorm
+from rl import (
+    RLConfig,
+    ensure_rl_checkpoint,
+    grpo_loss,
+    rhyme_key,
+    rl_checkpoint_ready,
+    score_couplet,
+    token_logprobs,
+)
+from rl import main as rl_main
 from sample import SampleConfig, sample, sample_stream
 from sample import main as sample_main
 from sft import (
@@ -1172,6 +1182,191 @@ class PipelineTests(unittest.TestCase):
                 sys, "argv", ["src/sample.py", "--list", "--data-path", tmp]
             ):
                 sample_main()
+
+    def test_rl_couplet_rubric_grpo_cache_and_cli(self) -> None:
+        self.assertEqual(rhyme_key("night"), rhyme_key("light"))
+        self.assertNotEqual(rhyme_key("speak"), rhyme_key("sword"))
+
+        perfect = score_couplet(
+            "O gentle love, look upon this starry night,\n"
+            "Thy noble words bring forth a golden light.",
+            stopped_cleanly=True,
+        )
+        self.assertEqual(perfect["clean_stop"], 1.0)
+        self.assertEqual(perfect["two_line"], 1.0)
+        self.assertEqual(perfect["rhyme"], 1.0)
+        self.assertAlmostEqual(perfect["reward"], 1.0, places=5)
+
+        same_word = score_couplet(
+            "O gentle love, look upon this bright day,\n"
+            "And let thy heart enjoy the happy day.",
+            stopped_cleanly=True,
+        )
+        self.assertEqual(same_word["rhyme"], 0.0)
+
+        leaked = score_couplet(
+            "O gentle love, look upon this starry night,\n"
+            "JULIET:\nThy noble words bring forth a golden light.",
+            stopped_cleanly=True,
+        )
+        self.assertLess(leaked["reward"], perfect["reward"])
+
+        spam = score_couplet(
+            "one two three one two three night\none two three one two three light",
+            stopped_cleanly=False,
+        )
+        self.assertLess(spam["reward"], 0.7)
+
+        # GRPO loss math: zero KL at step 0, tie stability, and policy gradient direction.
+        pol = torch.tensor([[-1.0, -2.0], [-1.5, -1.5]], requires_grad=True)
+        ref = pol.detach().clone()
+        mask = torch.ones((2, 2), dtype=torch.bool)
+        loss_tie, stats_tie = grpo_loss(
+            pol, ref, mask, torch.tensor([0.5, 0.5]), kl_coef=0.05
+        )
+        self.assertAlmostEqual(stats_tie["kl"], 0.0, places=6)
+        self.assertEqual(stats_tie["adv_std"], 0.0)
+        self.assertTrue(torch.isfinite(loss_tie))
+
+        loss_pg, _ = grpo_loss(pol, ref, mask, torch.tensor([1.0, 0.0]), kl_coef=0.0)
+        loss_pg.backward()
+        assert pol.grad is not None
+        # Positive advantage row 0 has negative gradient -> SGD/AdamW increases logp.
+        self.assertTrue(bool((pol.grad[0] < 0).all()))
+        self.assertTrue(bool((pol.grad[1] > 0).all()))
+
+        tiny_m = GPT(
+            GPTConfig(block_size=12, vocab_size=16, n_layer=1, n_head=2, n_embd=8)
+        )
+        tiny_m.eval()
+        lp = token_logprobs(
+            tiny_m,
+            torch.randint(0, 10, (2, 4)),
+            torch.randint(0, 10, (2, 4)),
+            valid_vocab_size=10,
+        )
+        self.assertEqual(lp.shape, (2, 4))
+        self.assertTrue(bool((lp <= 0).all()))
+
+        rl_ds = {
+            "train": {
+                "text": [
+                    (
+                        "First Citizen:\nBefore we proceed any further, hear me speak.\n\n"
+                        "All:\nSpeak, speak.\n\n"
+                    )
+                    * 8
+                ]
+            },
+            "test": {
+                "text": [
+                    (
+                        "ROMEO:\nWhat light through yonder window breaks?\n\n"
+                        "JULIET:\nSpeak again, bright angel!\n\n"
+                    )
+                    * 4
+                ]
+            },
+        }
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("tokenizer.download", return_value=rl_ds),
+            patch("sft.download", return_value=rl_ds),
+            patch("rl.download", return_value=rl_ds),
+        ):
+            tmp_path = Path(tmp)
+            char_cfg = _tiny_cfg(tmp, tokenizer="char", max_iters=2, log_iters=1)
+            prepare_tokens(char_cfg)
+            char_ckpt = ensure_checkpoint(char_cfg)
+            with self.assertRaises(ValueError):
+                ensure_rl_checkpoint(
+                    RLConfig(
+                        init_from=str(char_ckpt),
+                        data_path=tmp_path,
+                        device="cpu",
+                        max_iters=2,
+                        group_size=2,
+                        max_new_tokens=4,
+                        log_iters=1,
+                        eval_prompts=1,
+                    )
+                )
+
+            _reset_acc()
+            base_cfg = _tiny_cfg(tmp, block_size=24, max_iters=2, log_iters=1)
+            prepare_tokens(base_cfg)
+            base_ckpt = ensure_checkpoint(base_cfg)
+
+            _reset_acc()
+            sft_ckpt = ensure_sft_checkpoint(
+                SFTConfig(
+                    init_from=str(base_ckpt),
+                    data_path=tmp_path,
+                    device="cpu",
+                    max_iters=2,
+                    warmup_iters=1,
+                    batch_size=2,
+                    log_iters=1,
+                    eval_iters=1,
+                    eval_samples=1,
+                )
+            )
+
+            rl_cfg = RLConfig(
+                init_from=str(sft_ckpt),
+                data_path=tmp_path,
+                device="cpu",
+                max_iters=3,
+                group_size=2,
+                max_new_tokens=6,
+                log_iters=1,
+                eval_prompts=2,
+            )
+            _reset_acc()
+            rl_ckpt = ensure_rl_checkpoint(rl_cfg)
+            self.assertTrue(rl_checkpoint_ready(rl_cfg))
+
+            with patch("rl.train_rl") as mock_rl:
+                self.assertEqual(ensure_rl_checkpoint(rl_cfg), rl_ckpt)
+                mock_rl.assert_not_called()
+
+            saved = json.loads((rl_ckpt / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["stage"], "rl")
+            self.assertIn("reward", saved["metrics"])
+            self.assertEqual(len(saved["history"]), 3)
+
+            # CLI smoke test with kl_coef=0.0 (auto-picks sft_ckpt).
+            _reset_acc()
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "src/rl.py",
+                    "--data-path",
+                    tmp,
+                    "--device",
+                    "cpu",
+                    "--max-iters",
+                    "2",
+                    "--group-size",
+                    "2",
+                    "--max-new-tokens",
+                    "4",
+                    "--kl-coef",
+                    "0.0",
+                    "--log-iters",
+                    "1",
+                    "--eval-prompts",
+                    "1",
+                ],
+            ):
+                rl_main()
+
+            runs = list_checkpoints(tmp_path)
+            stages = [r["stage"] for r in runs]
+            self.assertIn("pretrain", stages)
+            self.assertIn("sft", stages)
+            self.assertIn("rl", stages)
 
 
 if __name__ == "__main__":
