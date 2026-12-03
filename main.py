@@ -28,6 +28,7 @@ with app.setup:
         format_leaderboard,
         loss_curve_chart,
         next_token_chart,
+        rl_metrics_chart,
         token_chips_html,
     )
 
@@ -58,14 +59,20 @@ def _(config, token_dir):
 @app.cell
 def _(checkpoint_dir, config):
     runs = list_checkpoints(config.data_path)
-    run_options = {
-        (
-            f"{run['name']} (val_bpb={run['val_bpb']:.3f})"
-            if run["val_bpb"] is not None
-            else run["name"]
-        ): str(run["path"])
-        for run in runs
-    }
+
+    def _run_label(run: dict[str, object]) -> str:
+        stage = str(run.get("stage", "pretrain"))
+        if stage == "rl" and run.get("reward") is not None:
+            return f"[{stage}] {run['name']} (reward={float(str(run['reward'])):.3f})"
+        if stage == "sft" and run.get("val_loss") is not None:
+            return (
+                f"[{stage}] {run['name']} (val_loss={float(str(run['val_loss'])):.4f})"
+            )
+        if run.get("val_bpb") is not None:
+            return f"[{stage}] {run['name']} (val_bpb={float(str(run['val_bpb'])):.3f})"
+        return f"[{stage}] {run['name']}"
+
+    run_options = {_run_label(run): str(run["path"]) for run in runs}
     if not run_options:
         run_options = {checkpoint_dir.name: str(checkpoint_dir)}
 
@@ -106,24 +113,69 @@ def _(ckpt_picker, config):
     )
 
     saved_meta = read_json(selected_ckpt / "config.json") or {}
+    stage = str(saved_meta.get("stage", "pretrain"))
     raw_losses = saved_meta.get("losses")
     loss_map = raw_losses if isinstance(raw_losses, dict) else {}
-    val_loss = loss_map.get("val")
-    val_bpb = loss_map.get("val_bpb")
-    if (
-        val_bpb is None
-        and isinstance(val_loss, (int, float))
-        and not isinstance(val_loss, bool)
-    ):
-        val_bpb = compute_bpb(
-            float(val_loss), active_cfg.meta_path, active_cfg.val_path
-        )
+    raw_metrics = saved_meta.get("metrics")
+    metric_map = raw_metrics if isinstance(raw_metrics, dict) else {}
+
+    def _fmt_num(val: object, fmt: str) -> str:
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return format(float(val), fmt)
+        return "—"
 
     tok_label = (
         f"bpe-{active_cfg.bpe_vocab_size}"
         if active_cfg.tokenizer == "bpe"
         else active_cfg.tokenizer
     )
+
+    if stage == "rl":
+        _two_line = metric_map.get("two_line_rate")
+        _rhyme = metric_map.get("rhyme_rate")
+        _stat_mid_a = mo.stat(
+            value=_fmt_num(metric_map.get("reward"), ".3f"),
+            label="Mean Reward",
+            bordered=True,
+        )
+        _stat_mid_b = mo.stat(
+            value=f"{_fmt_num(_two_line, '.0%')} / {_fmt_num(_rhyme, '.0%')}",
+            label="2-Line / Rhyme",
+            bordered=True,
+        )
+    elif stage == "sft":
+        _stat_mid_a = mo.stat(
+            value=_fmt_num(loss_map.get("val"), ".4f"),
+            label="Val Loss (Masked)",
+            bordered=True,
+        )
+        _stat_mid_b = mo.stat(
+            value=_fmt_num(metric_map.get("clean_stop_rate"), ".0%"),
+            label="Clean Stop %",
+            bordered=True,
+        )
+    else:
+        val_loss = loss_map.get("val")
+        val_bpb = loss_map.get("val_bpb")
+        if (
+            val_bpb is None
+            and isinstance(val_loss, (int, float))
+            and not isinstance(val_loss, bool)
+        ):
+            val_bpb = compute_bpb(
+                float(val_loss), active_cfg.meta_path, active_cfg.val_path
+            )
+        _stat_mid_a = mo.stat(
+            value=_fmt_num(val_loss, ".4f"),
+            label="Val Loss",
+            bordered=True,
+        )
+        _stat_mid_b = mo.stat(
+            value=_fmt_num(val_bpb, ".3f"),
+            label="Val BPB",
+            bordered=True,
+        )
+
     stats = mo.hstack(
         [
             mo.stat(
@@ -131,29 +183,11 @@ def _(ckpt_picker, config):
                 label="Parameters",
                 bordered=True,
             ),
+            _stat_mid_a,
+            _stat_mid_b,
             mo.stat(
-                value=(
-                    f"{float(val_loss):.4f}"
-                    if isinstance(val_loss, (int, float))
-                    and not isinstance(val_loss, bool)
-                    else "—"
-                ),
-                label="Val Loss",
-                bordered=True,
-            ),
-            mo.stat(
-                value=(
-                    f"{float(val_bpb):.3f}"
-                    if isinstance(val_bpb, (int, float))
-                    and not isinstance(val_bpb, bool)
-                    else "—"
-                ),
-                label="Val BPB",
-                bordered=True,
-            ),
-            mo.stat(
-                value=f"{active_cfg.arch} · {tok_label}",
-                label="Arch & Tokenizer",
+                value=f"{stage} · {active_cfg.arch} · {tok_label}",
+                label="Stage · Arch · Tokenizer",
                 bordered=True,
             ),
         ],
@@ -162,22 +196,29 @@ def _(ckpt_picker, config):
 
     history = saved_meta.get("history")
     if isinstance(history, list) and history:
-        curve_view: object = mo.ui.altair_chart(loss_curve_chart(history))
+        if stage == "rl":
+            curve_view: object = mo.ui.altair_chart(rl_metrics_chart(history))
+        elif stage == "sft":
+            curve_view = mo.ui.altair_chart(
+                loss_curve_chart(history, title="SFT Masked Train & Validation Loss")
+            )
+        else:
+            curve_view = mo.ui.altair_chart(loss_curve_chart(history))
     else:
         curve_view = mo.callout(
             mo.md(
                 "No step-by-step training history saved in this checkpoint. "
-                "New runs automatically record loss curves for plotting."
+                "New runs automatically record loss/reward curves for plotting."
             ),
             kind="info",
         )
 
     mo.vstack([mo.md("### Model Overview & Training Curve"), stats, curve_view])
-    return active_cfg, model
+    return active_cfg, model, stage
 
 
 @app.cell
-def _(model):
+def _(model, stage):
     speaker_preset = mo.ui.dropdown(
         options={
             "Romeo": "ROMEO:\n",
@@ -185,9 +226,14 @@ def _(model):
             "Hamlet": "HAMLET:\n",
             "King Lear": "KING LEAR:\n",
             "First Citizen": "First Citizen:\n",
+            "First Citizen → All": (
+                "First Citizen:\n"
+                "Before we proceed any further, hear me speak.\n\n"
+                "All:\n"
+            ),
             "Newline": "\n",
         },
-        value="Romeo",
+        value="First Citizen → All" if stage in {"sft", "rl"} else "Romeo",
         label="Speaker preset",
     )
     temp_slider = mo.ui.slider(
@@ -234,7 +280,9 @@ def _(model):
     seed_num = mo.ui.number(
         start=0, stop=999999, step=1, value=42, debounce=True, label="Seed"
     )
-    stop_eot_box = mo.ui.checkbox(value=False, label="Stop at <|endoftext|>")
+    stop_eot_box = mo.ui.checkbox(
+        value=stage in {"sft", "rl"}, label="Stop at <|endoftext|>"
+    )
     regen_button = mo.ui.button(
         value=0,
         on_click=lambda count: (count or 0) + 1,

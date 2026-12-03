@@ -74,6 +74,7 @@ from visualize import (
     format_leaderboard,
     loss_curve_chart,
     next_token_chart,
+    rl_metrics_chart,
     token_chips_html,
 )
 
@@ -971,24 +972,52 @@ class PipelineTests(unittest.TestCase):
         empty_df = format_leaderboard([])
         self.assertEqual(len(empty_df), 0)
         self.assertIn("Val BPB", empty_df.columns)
+        self.assertIn("Stage", empty_df.columns)
+        self.assertIn("Reward", empty_df.columns)
 
         df = format_leaderboard(
             [
                 {
                     "name": "run-a",
+                    "stage": "pretrain",
                     "corpus": "tiny-shakespeare",
                     "arch": "modern",
                     "tokenizer": "bpe-1024",
                     "params_m": 11.0158,
                     "val_loss": 4.26341,
                     "val_bpb": 2.7257,
-                    "train_loss": 0.62965,
+                    "reward": None,
                     "max_iters": 3000,
                 }
             ]
         )
         self.assertEqual(len(df), 1)
         self.assertEqual(df.iloc[0]["Val BPB"], 2.726)
+        self.assertEqual(df.iloc[0]["Stage"], "pretrain")
+
+        rl_spec = rl_metrics_chart(
+            [
+                {
+                    "step": 0,
+                    "reward": 0.25,
+                    "clean_stop_rate": 0.5,
+                    "two_line_rate": 0.2,
+                    "rhyme_rate": 0.05,
+                    "kl": 0.0,
+                    "lr": 3e-5,
+                },
+                {
+                    "step": 20,
+                    "reward": 0.65,
+                    "clean_stop_rate": 0.9,
+                    "two_line_rate": 0.7,
+                    "rhyme_rate": 0.45,
+                    "kl": 0.03,
+                    "lr": 3e-5,
+                },
+            ]
+        ).to_dict()
+        self.assertIn("datasets", rl_spec)
 
         with self.assertRaises(ValueError):
             loss_curve_chart([])

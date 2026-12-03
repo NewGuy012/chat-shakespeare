@@ -19,13 +19,14 @@ _CHIP_PALETTE = (
 
 _LEADERBOARD_COLS = [
     "Checkpoint",
+    "Stage",
     "Corpus",
     "Arch",
     "Tokenizer",
     "Params (M)",
     "Val Loss",
     "Val BPB",
-    "Train Loss",
+    "Reward",
     "Iters",
 ]
 
@@ -46,6 +47,7 @@ def format_leaderboard(runs: list[dict[str, Any]]) -> pd.DataFrame:
     rows = [
         {
             "Checkpoint": run["name"],
+            "Stage": run.get("stage", "pretrain"),
             "Corpus": run["corpus"],
             "Arch": run["arch"],
             "Tokenizer": run["tokenizer"],
@@ -64,9 +66,9 @@ def format_leaderboard(runs: list[dict[str, Any]]) -> pd.DataFrame:
                 if run.get("val_bpb") is not None
                 else None
             ),
-            "Train Loss": (
-                round(float(run["train_loss"]), 4)
-                if run.get("train_loss") is not None
+            "Reward": (
+                round(float(run["reward"]), 3)
+                if run.get("reward") is not None
                 else None
             ),
             "Iters": run.get("max_iters"),
@@ -76,7 +78,10 @@ def format_leaderboard(runs: list[dict[str, Any]]) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=_LEADERBOARD_COLS)
 
 
-def loss_curve_chart(history: list[dict[str, Any]]) -> alt.Chart:
+def loss_curve_chart(
+    history: list[dict[str, Any]],
+    title: str = "Training & Validation Loss",
+) -> alt.Chart:
     """Build an interactive Altair train/val loss curve from saved history entries."""
     if not history:
         raise ValueError("Cannot build loss curve from empty history")
@@ -123,7 +128,61 @@ def loss_curve_chart(history: list[dict[str, Any]]) -> alt.Chart:
             ),
             tooltip=tooltips,
         )
-        .properties(title="Training & Validation Loss", width="container", height=280)
+        .properties(title=title, width="container", height=280)
+        .interactive()
+    )
+
+
+def rl_metrics_chart(history: list[dict[str, Any]]) -> alt.Chart:
+    """Build an interactive Altair chart of RL reward, structure, and rhyme metrics."""
+    if not history:
+        raise ValueError("Cannot build RL chart from empty history")
+
+    metric_labels = (
+        ("reward", "Reward"),
+        ("clean_stop_rate", "Clean Stop"),
+        ("two_line_rate", "2-Line"),
+        ("rhyme_rate", "Rhyme"),
+    )
+    rows: list[dict[str, Any]] = []
+    for entry in history:
+        meta = {
+            "step": int(entry["step"]),
+            "kl": entry.get("kl"),
+            "lr": entry.get("lr"),
+        }
+        for key, label in metric_labels:
+            if key in entry and entry[key] is not None:
+                rows.append({**meta, "metric": label, "value": float(entry[key])})
+
+    if not rows:
+        raise ValueError("No RL metrics found in history")
+
+    df = pd.DataFrame(rows)
+    tooltips: list[alt.Tooltip] = [
+        alt.Tooltip("step:Q", title="Step", format=",d"),
+        alt.Tooltip("metric:N", title="Metric"),
+        alt.Tooltip("value:Q", title="Score", format=".3f"),
+    ]
+    if df["kl"].notna().any():
+        tooltips.append(alt.Tooltip("kl:Q", title="KL", format=".4f"))
+    if df["lr"].notna().any():
+        tooltips.append(alt.Tooltip("lr:Q", title="LR", format=".2e"))
+
+    chart: Any = alt.Chart(df)
+    return (
+        chart.mark_line(strokeWidth=2.5, point=True)
+        .encode(
+            x=alt.X("step:Q", title="RL Step"),
+            y=alt.Y("value:Q", title="Score / Rate", scale=alt.Scale(domain=[0, 1])),
+            color=alt.Color("metric:N", title="Metric"),
+            tooltip=tooltips,
+        )
+        .properties(
+            title="RL Couplet Reward & Rubric Breakdown",
+            width="container",
+            height=280,
+        )
         .interactive()
     )
 
