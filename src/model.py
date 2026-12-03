@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import torch
 from huggingface_hub import hf_hub_download
@@ -166,6 +168,7 @@ class CausalSelfAttention(nn.Module):
         rope: tuple[torch.Tensor, torch.Tensor] | None = None,
         pos_offset: int = 0,
         kv_cache: KVCache | None = None,
+        attn_out: list[torch.Tensor] | None = None,
     ) -> torch.Tensor:
         B, T, C = x.size()
         head_dim = C // self.n_head
@@ -195,14 +198,29 @@ class CausalSelfAttention(nn.Module):
         else:
             is_causal = True
 
-        y = F.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            attn_mask=attn_mask,
-            dropout_p=self.dropout if self.training else 0.0,
-            is_causal=is_causal,
-        )
+        if attn_out is not None:
+            scores = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(head_dim))
+            if attn_mask is not None:
+                scores = scores.masked_fill(~attn_mask, float("-inf"))
+            elif is_causal:
+                causal = torch.ones(
+                    T, k.size(2), dtype=torch.bool, device=x.device
+                ).tril()
+                scores = scores.masked_fill(~causal, float("-inf"))
+            weights = F.softmax(scores.float(), dim=-1)
+            attn_out.append(weights[0].detach().cpu())
+            if self.training and self.dropout > 0:
+                weights = F.dropout(weights, p=self.dropout)
+            y = weights.to(v.dtype) @ v
+        else:
+            y = F.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=attn_mask,
+                dropout_p=self.dropout if self.training else 0.0,
+                is_causal=is_causal,
+            )
         y = y.transpose(1, 2).contiguous().view(B, T, C)
         return self.resid_dropout(self.c_proj(y))
 
@@ -235,9 +253,14 @@ class Block(nn.Module):
         rope: tuple[torch.Tensor, torch.Tensor] | None = None,
         pos_offset: int = 0,
         kv_cache: KVCache | None = None,
+        attn_out: list[torch.Tensor] | None = None,
     ) -> torch.Tensor:
         x = x + self.attn(
-            self.ln_1(x), rope=rope, pos_offset=pos_offset, kv_cache=kv_cache
+            self.ln_1(x),
+            rope=rope,
+            pos_offset=pos_offset,
+            kv_cache=kv_cache,
+            attn_out=attn_out,
         )
         return x + self.mlp(self.ln_2(x))
 
@@ -270,6 +293,100 @@ class Transformer(nn.Module):
             [Block(config, layer_idx=i) for i in range(config.n_layer)]
         )
         self.ln_f = _make_norm(config, config.n_embd)
+
+
+def _validate_sampling_args(
+    idx: torch.Tensor,
+    max_new_tokens: int,
+    *,
+    temperature: float,
+    top_k: int | None,
+    top_p: float | None,
+    valid_vocab_size: int | None,
+) -> None:
+    if idx.ndim != 2 or idx.size(1) == 0:
+        raise ValueError("idx must be a non-empty 2D tensor of shape (batch, seq_len)")
+    if max_new_tokens < 0:
+        raise ValueError(f"max_new_tokens must be >= 0, got {max_new_tokens}")
+    if isinstance(temperature, bool) or temperature < 0:
+        raise ValueError(f"temperature must be >= 0, got {temperature}")
+    if top_k is not None and (not is_int(top_k) or top_k < 1):
+        raise ValueError(f"top_k must be >= 1, got {top_k}")
+    if top_p is not None and (isinstance(top_p, bool) or not 0.0 < float(top_p) <= 1.0):
+        raise ValueError(f"top_p must be in (0, 1], got {top_p}")
+    if valid_vocab_size is not None and (
+        not is_int(valid_vocab_size) or valid_vocab_size < 1
+    ):
+        raise ValueError(f"valid_vocab_size must be >= 1, got {valid_vocab_size}")
+
+
+def _filter_logits(
+    logits: torch.Tensor,
+    *,
+    temperature: float = 1.0,
+    top_k: int | None = None,
+    top_p: float | None = None,
+    valid_vocab_size: int | None = None,
+) -> torch.Tensor:
+    """Apply vocab mask, temperature, top-k, and top-p filtering, returning probabilities."""
+    scores = logits.float()
+    valid_limit = (
+        min(valid_vocab_size, scores.size(-1))
+        if valid_vocab_size is not None
+        else scores.size(-1)
+    )
+    if valid_limit < scores.size(-1):
+        scores = scores.clone()
+        scores[:, valid_limit:] = -float("inf")
+
+    if temperature == 0.0:
+        best = scores.argmax(dim=-1, keepdim=True)
+        probs = torch.zeros_like(scores)
+        probs.scatter_(1, best, 1.0)
+        return probs
+
+    scores = scores / temperature
+    if top_k is not None:
+        k = min(top_k, valid_limit)
+        top_vals, _ = torch.topk(scores, k)
+        scores = scores.masked_fill(scores < top_vals[:, [-1]], -float("inf"))
+
+    probs = F.softmax(scores, dim=-1)
+    if top_p is not None and top_p < 1.0:
+        sorted_probs, sorted_idx = torch.sort(probs, descending=True, dim=-1)
+        cum_probs = sorted_probs.cumsum(dim=-1)
+        # Keep the minimal nucleus whose cumulative probability reaches top_p (always keeping top-1).
+        remove_sorted = (cum_probs - sorted_probs) >= top_p
+        remove_sorted[:, 0] = False
+        remove_mask = torch.zeros_like(remove_sorted).scatter_(
+            1, sorted_idx, remove_sorted
+        )
+        probs = probs.masked_fill(remove_mask, 0.0)
+        probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    return probs
+
+
+def _sample_from_logits(
+    logits: torch.Tensor | None,
+    *,
+    temperature: float,
+    top_k: int | None,
+    top_p: float | None,
+    valid_vocab_size: int | None,
+    generator: torch.Generator | None,
+) -> torch.Tensor:
+    if logits is None:
+        raise RuntimeError("Expected logits during generation")
+    probs = _filter_logits(
+        logits[:, -1, :],
+        temperature=temperature,
+        top_k=top_k,
+        top_p=top_p,
+        valid_vocab_size=valid_vocab_size,
+    )
+    if temperature == 0.0:
+        return probs.argmax(dim=-1)
+    return torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
 
 
 class GPT(nn.Module):
@@ -309,6 +426,7 @@ class GPT(nn.Module):
         pos_offset: int = 0,
         kv_cache: KVCache | None = None,
         return_logits: bool = True,
+        attn_out: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         _, t = idx.size()
         if pos_offset < 0 or pos_offset + t > self.config.block_size:
@@ -332,7 +450,13 @@ class GPT(nn.Module):
                 )
 
         for block in self.transformer.h:
-            x = block(x, rope=rope, pos_offset=pos_offset, kv_cache=kv_cache)
+            x = block(
+                x,
+                rope=rope,
+                pos_offset=pos_offset,
+                kv_cache=kv_cache,
+                attn_out=attn_out,
+            )
         x = self.transformer.ln_f(x)
 
         if targets is not None:
@@ -461,28 +585,29 @@ class GPT(nn.Module):
         )
 
     @torch.no_grad()
-    def generate(
+    def generate_stream(
         self,
         idx: torch.Tensor,
         max_new_tokens: int,
+        *,
         temperature: float = 1.0,
         top_k: int | None = None,
+        top_p: float | None = None,
         valid_vocab_size: int | None = None,
-    ) -> torch.Tensor:
-        if idx.ndim != 2 or idx.size(1) == 0:
-            raise ValueError(
-                "idx must be a non-empty 2D tensor of shape (batch, seq_len)"
-            )
-        if max_new_tokens < 0:
-            raise ValueError(f"max_new_tokens must be >= 0, got {max_new_tokens}")
-        if temperature <= 0:
-            raise ValueError(f"temperature must be > 0, got {temperature}")
-        if top_k is not None and top_k < 1:
-            raise ValueError(f"top_k must be >= 1, got {top_k}")
-        if valid_vocab_size is not None and valid_vocab_size < 1:
-            raise ValueError(f"valid_vocab_size must be >= 1, got {valid_vocab_size}")
+        stop_token_id: int | None = None,
+        seed: int | None = None,
+    ) -> Iterator[torch.Tensor]:
+        """Autoregressively yield generated token tensors of shape (batch,) step by step."""
+        _validate_sampling_args(
+            idx,
+            max_new_tokens,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            valid_vocab_size=valid_vocab_size,
+        )
         if max_new_tokens == 0:
-            return idx
+            return
 
         bsz, prompt_len = idx.size()
         block_size = self.config.block_size
@@ -492,33 +617,26 @@ class GPT(nn.Module):
         out[:, :prompt_len] = idx
 
         kv_cache = KVCache(self.config.n_layer, block_size)
-        valid_limit = (
-            min(valid_vocab_size, self.config.vocab_size)
-            if valid_vocab_size is not None
-            else self.config.vocab_size
+        generator = (
+            torch.Generator(device=idx.device).manual_seed(seed)
+            if seed is not None
+            else None
         )
-
-        def sample_next(logits: torch.Tensor | None) -> torch.Tensor:
-            if logits is None:
-                raise RuntimeError("Expected logits during generation")
-            scaled = logits[:, -1, :].float() / temperature
-            if valid_limit < scaled.size(-1):
-                scaled[:, valid_limit:] = -float("inf")
-            if top_k is not None:
-                k = min(top_k, valid_limit)
-                v, _ = torch.topk(scaled, k)
-                scaled[scaled < v[:, [-1]]] = -float("inf")
-            return torch.multinomial(F.softmax(scaled, dim=-1), num_samples=1)
-
-        ctx = out[:, max(0, prompt_len - block_size) : prompt_len]
-        logits, _ = self(ctx, pos_offset=0, kv_cache=kv_cache)
-        cache_len = ctx.size(1)
-        out[:, prompt_len] = sample_next(logits).squeeze(-1)
-
+        finished = (
+            torch.zeros(bsz, dtype=torch.bool, device=idx.device)
+            if stop_token_id is not None and bsz > 1
+            else None
+        )
         slide_keep = max(block_size // 2, 1)
-        for step in range(1, max_new_tokens):
+        cache_len = 0
+
+        for step in range(max_new_tokens):
             cur_end = prompt_len + step
-            if cache_len < block_size:
+            if step == 0:
+                ctx = out[:, max(0, prompt_len - block_size) : prompt_len]
+                logits, _ = self(ctx, pos_offset=0, kv_cache=kv_cache)
+                cache_len = ctx.size(1)
+            elif cache_len < block_size:
                 logits, _ = self(
                     out[:, cur_end - 1 : cur_end],
                     pos_offset=cache_len,
@@ -532,5 +650,104 @@ class GPT(nn.Module):
                     kv_cache=kv_cache,
                 )
                 cache_len = slide_keep
-            out[:, cur_end] = sample_next(logits).squeeze(-1)
-        return out
+
+            next_tok = _sample_from_logits(
+                logits,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                valid_vocab_size=valid_vocab_size,
+                generator=generator,
+            )
+            if stop_token_id is not None:
+                if bsz == 1:
+                    if int(next_tok.item()) == stop_token_id:
+                        return
+                else:
+                    assert finished is not None
+                    next_tok = torch.where(finished, stop_token_id, next_tok)
+                    finished = finished | (next_tok == stop_token_id)
+                    if bool(finished.all()):
+                        return
+
+            out[:, cur_end] = next_tok
+            yield next_tok
+
+    @torch.no_grad()
+    def generate(
+        self,
+        idx: torch.Tensor,
+        max_new_tokens: int,
+        temperature: float = 1.0,
+        top_k: int | None = None,
+        valid_vocab_size: int | None = None,
+        *,
+        top_p: float | None = None,
+        stop_token_id: int | None = None,
+        seed: int | None = None,
+    ) -> torch.Tensor:
+        """Generate up to max_new_tokens tokens and return (batch, prompt_len + generated)."""
+        steps = [
+            tok.unsqueeze(1)
+            for tok in self.generate_stream(
+                idx,
+                max_new_tokens,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                valid_vocab_size=valid_vocab_size,
+                stop_token_id=stop_token_id,
+                seed=seed,
+            )
+        ]
+        if not steps:
+            return idx
+        return torch.cat([idx, *steps], dim=1)
+
+    @torch.no_grad()
+    def inspect(
+        self,
+        idx: torch.Tensor,
+        *,
+        temperature: float = 1.0,
+        top_k: int | None = None,
+        top_p: float | None = None,
+        valid_vocab_size: int | None = None,
+        top_n: int = 10,
+        capture_attention: bool = True,
+    ) -> dict[str, Any]:
+        """Run one forward pass returning post-filter next-token probabilities and attention maps."""
+        _validate_sampling_args(
+            idx,
+            0,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            valid_vocab_size=valid_vocab_size,
+        )
+        if not is_int(top_n) or top_n < 1:
+            raise ValueError(f"top_n must be >= 1, got {top_n}")
+        ctx = idx[:, -self.config.block_size :]
+        attentions: list[torch.Tensor] | None = [] if capture_attention else None
+        logits, _ = self(ctx, attn_out=attentions)
+        if logits is None:
+            raise RuntimeError("Expected logits during inspection")
+        probs = _filter_logits(
+            logits[:, -1, :],
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            valid_vocab_size=valid_vocab_size,
+        )[0]
+        k = min(top_n, probs.numel())
+        top_probs, top_ids = torch.topk(probs, k)
+        top_tokens = [
+            (int(tid), float(prob))
+            for tid, prob in zip(top_ids.tolist(), top_probs.tolist(), strict=True)
+            if prob > 0.0
+        ]
+        return {
+            "top_tokens": top_tokens,
+            "attentions": attentions if attentions is not None else [],
+            "context_len": ctx.size(1),
+        }

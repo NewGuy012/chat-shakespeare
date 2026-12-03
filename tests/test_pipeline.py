@@ -19,7 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from hyperparameters import GPT2_VOCAB_SIZE, TrainConfig
 from model import GPT, Block, GPTConfig, KVCache, RMSNorm
-from sample import SampleConfig, sample
+from sample import SampleConfig, sample, sample_stream
+from sample import main as sample_main
 from tokenizer import (
     compute_bpb,
     get_eot_token_id,
@@ -285,10 +286,16 @@ class PipelineTests(unittest.TestCase):
             if model.transformer.wpe is not None:
                 self.assertEqual(model.transformer.wpe.num_embeddings, 4)
 
+            greedy_a = model.generate(idx, max_new_tokens=4, temperature=0.0)
+            greedy_b = model.generate(idx, max_new_tokens=4, temperature=0.0)
+            self.assertTrue(torch.equal(greedy_a, greedy_b))
+
             with self.assertRaises(ValueError):
-                model.generate(idx, max_new_tokens=1, temperature=0.0)
+                model.generate(idx, max_new_tokens=1, temperature=-0.1)
             with self.assertRaises(ValueError):
                 model.generate(idx, max_new_tokens=1, top_k=0)
+            with self.assertRaises(ValueError):
+                model.generate(idx, max_new_tokens=1, top_p=0.0)
             with self.assertRaises(ValueError):
                 model(idx, pos_offset=-1)
             with self.assertRaises(ValueError):
@@ -725,6 +732,213 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(runs[1]["name"], cfg.checkpoint_name)
             self.assertEqual(runs[1]["corpus"], cfg.corpus_id)
             self.assertTrue(runs[1]["has_history"])
+
+    def test_sampling_stream_top_p_eot_inspect_and_cli(self) -> None:
+        model = GPT(
+            GPTConfig(
+                block_size=8,
+                vocab_size=16,
+                n_layer=2,
+                n_head=2,
+                n_embd=8,
+                arch="modern",
+            )
+        )
+        model.eval()
+        idx = torch.randint(0, 10, (1, 3))
+
+        # Seeded generate and generate_stream match exactly.
+        gen_out = model.generate(
+            idx, max_new_tokens=5, temperature=0.8, top_k=6, top_p=0.9, seed=123
+        )
+        stream_tokens = [
+            int(t.item())
+            for t in model.generate_stream(
+                idx, max_new_tokens=5, temperature=0.8, top_k=6, top_p=0.9, seed=123
+            )
+        ]
+        self.assertEqual(gen_out[0, 3:].tolist(), stream_tokens)
+
+        # Tiny top_p still keeps at least top-1 token without crashing.
+        tiny_p = model.generate(idx, max_new_tokens=3, top_p=1e-6, seed=7)
+        self.assertEqual(tiny_p.shape, (1, 6))
+
+        # stop_token_id halts bsz=1 cleanly and terminates bsz>1 once all rows hit EOT.
+        with patch.object(
+            model,
+            "generate_stream",
+            wraps=model.generate_stream,
+        ):
+            # Force next token logits to emit token 0 (stop_token_id) at step 1 for bsz=1.
+            step_calls = 0
+
+            def fake_forward(x: torch.Tensor, **kwargs: Any):
+                nonlocal step_calls
+                logits = torch.full((x.size(0), 1, 16), -50.0)
+                if x.size(0) == 1:
+                    tok = 2 if step_calls == 0 else 0
+                    logits[:, 0, tok] = 50.0
+                else:
+                    # Row 0 stops on step 0, row 1 emits 3 then stops on step 1.
+                    if step_calls == 0:
+                        logits[0, 0, 0] = 50.0
+                        logits[1, 0, 3] = 50.0
+                    else:
+                        logits[:, 0, 0] = 50.0
+                step_calls += 1
+                return logits, None
+
+            with patch.object(model, "forward", side_effect=fake_forward):
+                out_single = model.generate(
+                    idx, max_new_tokens=5, temperature=0.0, stop_token_id=0
+                )
+                self.assertEqual(out_single[0, 3:].tolist(), [2])
+
+                step_calls = 0
+                out_batch = model.generate(
+                    idx.expand(2, -1),
+                    max_new_tokens=5,
+                    temperature=0.0,
+                    stop_token_id=0,
+                )
+                self.assertEqual(out_batch[0, 3:].tolist(), [0])
+                self.assertEqual(out_batch[1, 3:].tolist(), [3])
+
+        # Inspect returns filtered top_tokens and causal attention maps.
+        info_greedy = model.inspect(idx, temperature=0.0, top_n=5, valid_vocab_size=10)
+        self.assertEqual(len(info_greedy["top_tokens"]), 1)
+        self.assertAlmostEqual(info_greedy["top_tokens"][0][1], 1.0, places=5)
+        self.assertEqual(len(info_greedy["attentions"]), 2)
+        attn0 = info_greedy["attentions"][0]
+        self.assertEqual(attn0.shape, (2, 3, 3))
+        self.assertTrue(torch.allclose(attn0.sum(dim=-1), torch.ones(2, 3), atol=1e-5))
+        # Upper triangle above diagonal must be zero (causal mask).
+        self.assertEqual(float(torch.triu(attn0[0], diagonal=1).abs().max()), 0.0)
+
+        # SampleConfig validation + streaming UTF-8 multibyte buffering + CLI flags.
+        with self.assertRaises(ValueError):
+            SampleConfig(temperature=-0.5)
+        with self.assertRaises(ValueError):
+            SampleConfig(top_p=0.0)
+        with self.assertRaises(ValueError):
+            SampleConfig(top_p=1.2)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("tokenizer.download", return_value=_DS),
+        ):
+            cfg = _tiny_cfg(tmp, max_iters=2, log_iters=1)
+            prepare_tokens(cfg)
+            ckpt_dir = ensure_checkpoint(cfg)
+
+            # Force sample_stream to emit 3-byte UTF-8 em-dash across 3 BPE byte tokens.
+            _, enc, _ = load_tokenizer(cfg.meta_path)
+            em_dash_ids = enc("—")
+            self.assertGreater(len(em_dash_ids), 1)
+            _, loaded_m = load_checkpoint(ckpt_dir, device="cpu")
+            fake_toks = [torch.tensor([tid]) for tid in em_dash_ids]
+            with patch.object(
+                loaded_m, "generate_stream", return_value=iter(fake_toks)
+            ):
+                chunks = list(
+                    sample_stream(
+                        cfg,
+                        SampleConfig(start="First", max_new_tokens=len(em_dash_ids)),
+                        model=loaded_m,
+                    )
+                )
+            self.assertEqual("".join(chunks), "—")
+            self.assertNotIn("\ufffd", "".join(chunks))
+
+            # Batched sample(..., stop_on_eot=True) trims each row at EOT.
+            eot_id = get_eot_token_id(cfg.meta_path)
+            assert eot_id is not None
+            fake_batch = torch.tensor(
+                [
+                    enc("First") + [eot_id, enc("a")[0]],
+                    enc("First") + [enc("a")[0], eot_id],
+                ],
+                dtype=torch.long,
+            )
+            with patch.object(loaded_m, "generate", return_value=fake_batch):
+                trimmed = sample(
+                    cfg,
+                    SampleConfig(
+                        start="First", num_samples=2, max_new_tokens=2, stop_on_eot=True
+                    ),
+                    model=loaded_m,
+                )
+            self.assertEqual(trimmed, ["First", "Firsta"])
+
+            # CLI: --list, standard sampling, and --interactive loop.
+            for cli_args in (
+                ["src/sample.py", "--list", "--data-path", tmp],
+                [
+                    "src/sample.py",
+                    "--checkpoint",
+                    str(ckpt_dir),
+                    "--prompt",
+                    "First",
+                    "--max-new-tokens",
+                    "4",
+                    "--temperature",
+                    "0",
+                    "--top-k",
+                    "0",
+                    "--top-p",
+                    "0.9",
+                    "--seed",
+                    "42",
+                    "--device",
+                    "cpu",
+                ],
+                [
+                    "src/sample.py",
+                    "--checkpoint",
+                    ckpt_dir.name,
+                    "--data-path",
+                    tmp,
+                    "--max-new-tokens",
+                    "3",
+                    "--no-stream",
+                    "--device",
+                    "cpu",
+                ],
+            ):
+                with patch.object(sys, "argv", cli_args):
+                    sample_main()
+
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "src/sample.py",
+                        "--interactive",
+                        "--data-path",
+                        tmp,
+                        "--device",
+                        "cpu",
+                        "--max-new-tokens",
+                        "3",
+                    ],
+                ),
+                patch(
+                    "builtins.input",
+                    side_effect=[
+                        "/help",
+                        "/temp 0",
+                        "/topk 5",
+                        "/topp 0.8",
+                        "/tokens 2",
+                        "/seed 7",
+                        "/eot on",
+                        "First",
+                        "/quit",
+                    ],
+                ),
+            ):
+                sample_main()
 
 
 if __name__ == "__main__":
