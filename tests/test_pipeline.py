@@ -969,13 +969,9 @@ class PipelineTests(unittest.TestCase):
                 sample_main()
 
     def test_visualize_helpers(self) -> None:
-        empty_df = format_leaderboard([])
-        self.assertEqual(len(empty_df), 0)
-        self.assertIn("Val BPB", empty_df.columns)
-        self.assertIn("Stage", empty_df.columns)
-        self.assertIn("Reward", empty_df.columns)
+        self.assertEqual(format_leaderboard([]), [])
 
-        df = format_leaderboard(
+        rows = format_leaderboard(
             [
                 {
                     "name": "run-a",
@@ -991,9 +987,9 @@ class PipelineTests(unittest.TestCase):
                 }
             ]
         )
-        self.assertEqual(len(df), 1)
-        self.assertEqual(df.iloc[0]["Val BPB"], 2.726)
-        self.assertEqual(df.iloc[0]["Stage"], "pretrain")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["Val BPB"], 2.726)
+        self.assertEqual(rows[0]["Stage"], "pretrain")
 
         rl_spec = rl_metrics_chart(
             [
@@ -1017,7 +1013,7 @@ class PipelineTests(unittest.TestCase):
                 },
             ]
         ).to_dict()
-        self.assertIn("datasets", rl_spec)
+        self.assertEqual(len(rl_spec["data"]["values"]), 8)
 
         with self.assertRaises(ValueError):
             loss_curve_chart([])
@@ -1043,7 +1039,7 @@ class PipelineTests(unittest.TestCase):
                 },
             ]
         ).to_dict()
-        self.assertIn("datasets", loss_spec)
+        self.assertEqual(len(loss_spec["data"]["values"]), 4)
 
         html_out = token_chips_html([(1, "<script>"), (2, " \n")])
         self.assertNotIn("<script>", html_out)
@@ -1062,8 +1058,7 @@ class PipelineTests(unittest.TestCase):
             attn, pieces, head_idx=1, max_tokens=6
         ).to_dict()
         self.assertEqual(hm_spec["mark"]["type"], "rect")
-        datasets = next(iter(hm_spec["datasets"].values()))
-        self.assertEqual(len(datasets), 36)
+        self.assertEqual(len(hm_spec["data"]["values"]), 36)
 
         with self.assertRaises(ValueError):
             attention_heatmap_chart(attn, pieces, head_idx=5)

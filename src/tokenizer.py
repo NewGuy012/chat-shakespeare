@@ -1,9 +1,8 @@
 from __future__ import annotations
 
+import csv
 import math
-import os
 import shutil
-import tempfile
 from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
@@ -11,7 +10,7 @@ from typing import Any
 
 import tiktoken
 import torch
-from datasets import DatasetDict, load_dataset, load_from_disk
+from huggingface_hub import hf_hub_download
 from safetensors import SafetensorError, safe_open
 from safetensors.torch import save_file
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
@@ -76,7 +75,7 @@ def load_text_file(
     }
 
 
-def _split_texts(ds: DatasetDict | dict[str, Any]) -> tuple[list[str], list[str]]:
+def _split_texts(ds: dict[str, Any]) -> tuple[list[str], list[str]]:
     val_split = "validation" if "validation" in ds else "test"
     train_items = list(ds["train"]["text"])
     val_items = list(ds[val_split]["text"])
@@ -85,37 +84,36 @@ def _split_texts(ds: DatasetDict | dict[str, Any]) -> tuple[list[str], list[str]
     return train_items, val_items
 
 
-def download(config: TrainConfig) -> DatasetDict:
-    """Download or load cached tiny-shakespeare dataset."""
-    if config.download_path.exists():
-        loaded = load_from_disk(config.download_path)
-        if not isinstance(loaded, DatasetDict):
-            raise TypeError(
-                f"Expected DatasetDict at {config.download_path}, got {type(loaded).__name__}"
+def _read_split_csv(path: Path) -> list[str]:
+    with path.open(encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        cols = reader.fieldnames or []
+        col = "text" if "text" in cols else "Text" if "Text" in cols else None
+        if col is None:
+            raise ValueError(f"Missing 'text' column in {path}")
+        return [row[col] for row in reader]
+
+
+def download(config: TrainConfig) -> dict[str, dict[str, list[str]]]:
+    """Download or load cached tiny-shakespeare CSV splits."""
+    splits: dict[str, dict[str, list[str]]] = {}
+    for split in ("train", "test"):
+        dst = config.download_path / f"{split}.csv"
+        if not dst.is_file():
+            src = hf_hub_download(
+                repo_id=_DATASET_REPO,
+                filename=f"{split}.csv",
+                repo_type="dataset",
+                revision=_DATASET_REVISION,
             )
-        return loaded
-
-    dataset = load_dataset(_DATASET_REPO, revision=_DATASET_REVISION)
-    if not isinstance(dataset, DatasetDict):
-        raise TypeError(
-            f"Expected DatasetDict from load_dataset, got {type(dataset).__name__}"
-        )
-    if "Text" in dataset["train"].column_names:
-        dataset = dataset.rename_column("Text", "text")
-
-    config.download_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dir = Path(tempfile.mkdtemp(dir=config.download_path.parent, prefix=".dl."))
-    try:
-        dataset.save_to_disk(tmp_dir)
-        os.replace(tmp_dir, config.download_path)
-    except BaseException:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
-    return dataset
+            with atomic_path(dst) as tmp:
+                shutil.copyfile(src, tmp)
+        splits[split] = {"text": _read_split_csv(dst)}
+    return splits
 
 
 def tokenize_char(
-    ds: DatasetDict | dict[str, Any],
+    ds: dict[str, Any],
 ) -> tuple[dict[str, list[int]], dict[str, Any]]:
     """Character-level tokenize train/val splits and return (tokenized, meta)."""
     train_items, val_items = _split_texts(ds)
@@ -141,7 +139,7 @@ def tokenize_char(
 
 
 def tokenize_bpe(
-    ds: DatasetDict | dict[str, Any],
+    ds: dict[str, Any],
     vocab_size: int = DEFAULT_BPE_VOCAB_SIZE,
 ) -> tuple[dict[str, list[int]], dict[str, Any], Tokenizer]:
     """Train a byte-level BPE tokenizer and return (tokenized, meta, tokenizer)."""
@@ -191,7 +189,7 @@ def tokenize_bpe(
 
 
 def tokenize_gpt2(
-    ds: DatasetDict | dict[str, Any],
+    ds: dict[str, Any],
 ) -> tuple[dict[str, list[int]], dict[str, Any]]:
     """Tokenize train/val splits with GPT-2 BPE (tiktoken) and return (tokenized, meta)."""
     enc = _gpt2_encoding()
@@ -268,7 +266,7 @@ def prepare_tokens(config: TrainConfig, overwrite: bool = False) -> Path:
         print(f"Using cached {config.tokenizer} tokens: {config.token_dir}")
         return config.token_dir
 
-    ds: DatasetDict | dict[str, Any]
+    ds: dict[str, Any]
     if config.text_file is not None:
         ds = load_text_file(config.text_file)
     elif config.corpus_id is not None:

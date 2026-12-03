@@ -15,7 +15,6 @@ from typing import Any
 import torch
 from accelerate import Accelerator
 from accelerate.utils import set_seed
-from datasets import DatasetDict
 
 from hyperparameters import (
     _DEFAULT_ROOT,
@@ -176,7 +175,7 @@ class SFTConfig:
 
 
 def extract_dialogue_pairs(
-    ds: DatasetDict | dict[str, Any],
+    ds: dict[str, Any],
 ) -> dict[str, list[tuple[str, str]]]:
     """Parse consecutive (Speaker A cue, Speaker B reply) pairs from Tiny Shakespeare."""
     train_items, val_items = _split_texts(ds)
