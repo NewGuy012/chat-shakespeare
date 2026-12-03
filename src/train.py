@@ -540,29 +540,18 @@ def ensure_checkpoint(
 def _leaderboard_sort_key(row: dict[str, Any]) -> tuple[Any, ...]:
     stage = row.get("stage", "pretrain")
     if stage == "rl":
-        reward = row.get("reward")
-        return (
-            2,
-            0 if reward is not None else 1,
-            -(reward if reward is not None else -float("inf")),
-            row["name"],
-        )
+        r = row.get("reward")
+        return (2, r is None, -(r if r is not None else -float("inf")), row["name"])
     if stage == "sft":
-        val_loss = row.get("val_loss")
-        return (
-            1,
-            0 if val_loss is not None else 1,
-            val_loss if val_loss is not None else float("inf"),
-            row["name"],
-        )
-    val_bpb = row.get("val_bpb")
-    val_loss = row.get("val_loss")
+        v = row.get("val_loss")
+        return (1, v is None, v if v is not None else float("inf"), row["name"])
+    bpb, v = row.get("val_bpb"), row.get("val_loss")
     return (
         0,
-        0 if val_bpb is not None else 1,
-        val_bpb if val_bpb is not None else float("inf"),
-        0 if val_loss is not None else 1,
-        val_loss if val_loss is not None else float("inf"),
+        bpb is None,
+        bpb if bpb is not None else float("inf"),
+        v is None,
+        v if v is not None else float("inf"),
         row["name"],
     )
 
@@ -688,15 +677,19 @@ def main() -> None:
     parser.add_argument("--tokenizer", choices=VALID_TOKENIZERS, default=None)
     parser.add_argument("--vocab-size", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
-    parser.add_argument("--grad-accum", type=int, default=None)
+    parser.add_argument(
+        "--grad-accum", dest="gradient_accumulation_steps", type=int, default=None
+    )
     parser.add_argument("--block-size", type=int, default=None)
-    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--lr", dest="learning_rate", type=float, default=None)
     parser.add_argument("--max-iters", type=int, default=None)
     parser.add_argument("--log-iters", type=int, default=None)
     parser.add_argument("--eval-iters", type=int, default=None)
     parser.add_argument("--compile-mode", choices=VALID_COMPILE_MODES, default=None)
     parser.add_argument("--no-compile", action="store_true")
-    parser.add_argument("--early-stopping", type=int, default=None)
+    parser.add_argument(
+        "--early-stopping", dest="early_stopping_patience", type=int, default=None
+    )
     parser.add_argument("--text-file", type=Path, default=None)
     parser.add_argument("--data-path", type=Path, default=None)
     parser.add_argument("--overwrite", action="store_true")
@@ -711,27 +704,11 @@ def main() -> None:
     ):
         parser.error(f"Unknown --init-from checkpoint path: {args.init_from!r}")
 
-    arg_map = {
-        "arch": "arch",
-        "tokenizer": "tokenizer",
-        "vocab_size": "vocab_size",
-        "batch_size": "batch_size",
-        "grad_accum": "gradient_accumulation_steps",
-        "block_size": "block_size",
-        "lr": "learning_rate",
-        "max_iters": "max_iters",
-        "log_iters": "log_iters",
-        "eval_iters": "eval_iters",
-        "compile_mode": "compile_mode",
-        "early_stopping": "early_stopping_patience",
-        "text_file": "text_file",
-        "data_path": "data_path",
+    overrides = {
+        k: v
+        for k, v in vars(args).items()
+        if v is not None and k not in {"device", "no_compile", "overwrite"}
     }
-    overrides: dict[str, object] = {"init_from": args.init_from}
-    for arg_name, field_name in arg_map.items():
-        val = getattr(args, arg_name)
-        if val is not None:
-            overrides[field_name] = val
     if args.no_compile:
         overrides["compile"] = False
 
