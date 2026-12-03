@@ -21,6 +21,16 @@ from hyperparameters import GPT2_VOCAB_SIZE, TrainConfig
 from model import GPT, Block, GPTConfig, KVCache, RMSNorm
 from sample import SampleConfig, sample, sample_stream
 from sample import main as sample_main
+from sft import (
+    SFTConfig,
+    encode_sft_pairs,
+    ensure_sft_checkpoint,
+    extract_dialogue_pairs,
+    load_jsonl_pairs,
+    sample_sft_batch,
+    sft_checkpoint_ready,
+)
+from sft import main as sft_main
 from tokenizer import (
     compute_bpb,
     get_eot_token_id,
@@ -1018,6 +1028,150 @@ class PipelineTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             attention_heatmap_chart(attn, pieces, head_idx=5)
+
+    def test_sft_dialogue_masking_cache_and_cli(self) -> None:
+        sft_ds = {
+            "train": {
+                "text": [
+                    (
+                        "First Citizen:\nBefore we proceed any further, hear me speak.\n\n"
+                        "All:\nSpeak, speak.\n\n"
+                        "First Citizen:\nYou are all resolved?\n\n"
+                        "All:\nResolved, resolved.\n\n"
+                    )
+                    * 4
+                ]
+            },
+            "test": {
+                "text": [
+                    (
+                        "ROMEO:\nWhat light through yonder window breaks?\n\n"
+                        "JULIET:\nSpeak again, bright angel!\n\n"
+                    )
+                    * 3
+                ]
+            },
+        }
+        splits = extract_dialogue_pairs(sft_ds)
+        self.assertGreaterEqual(len(splits["train"]), 3)
+        self.assertGreaterEqual(len(splits["val"]), 2)
+        self.assertTrue(splits["train"][0][0].endswith("All:\n"))
+
+        # Verify prompt and right-padding tokens are masked with -1.
+        encoded = encode_sft_pairs(
+            [("A:\nhi\n\nB:\n", "yo"), ("A:\nhello there\n\nB:\n", "ok")],
+            lambda s: [ord(c) for c in s],
+            eot_id=0,
+            block_size=32,
+        )
+        bx, by = sample_sft_batch(
+            encoded, batch_size=2, pad_id=0, device=torch.device("cpu")
+        )
+        self.assertEqual(bx.shape, by.shape)
+        self.assertTrue(bool((by[:, :3] == -1).all()))
+        self.assertTrue(bool((by != -1).any()))
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("sft.download", return_value=sft_ds),
+            patch("tokenizer.download", return_value=sft_ds),
+        ):
+            tmp_path = Path(tmp)
+            # Char checkpoint has no <|endoftext|> and must be rejected.
+            char_cfg = _tiny_cfg(tmp, tokenizer="char", max_iters=2, log_iters=1)
+            prepare_tokens(char_cfg)
+            char_ckpt = ensure_checkpoint(char_cfg)
+            with self.assertRaises(ValueError):
+                ensure_sft_checkpoint(
+                    SFTConfig(
+                        init_from=str(char_ckpt),
+                        data_path=tmp_path,
+                        device="cpu",
+                        max_iters=2,
+                        log_iters=1,
+                        eval_iters=1,
+                        batch_size=2,
+                    )
+                )
+
+            _reset_acc()
+            base_cfg = _tiny_cfg(tmp, block_size=24, max_iters=2, log_iters=1)
+            prepare_tokens(base_cfg)
+            base_ckpt = ensure_checkpoint(base_cfg)
+
+            sft_cfg = SFTConfig(
+                init_from=str(base_ckpt),
+                data_path=tmp_path,
+                device="cpu",
+                max_iters=4,
+                warmup_iters=1,
+                batch_size=2,
+                log_iters=2,
+                eval_iters=1,
+                eval_samples=2,
+            )
+            _reset_acc()
+            sft_ckpt = ensure_sft_checkpoint(sft_cfg)
+            self.assertTrue(sft_checkpoint_ready(sft_cfg))
+
+            # Cache hit skips train_sft.
+            with patch("sft.train_sft") as mock_sft:
+                self.assertEqual(ensure_sft_checkpoint(sft_cfg), sft_ckpt)
+                mock_sft.assert_not_called()
+
+            saved = json.loads((sft_ckpt / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["stage"], "sft")
+            self.assertNotIn("data_path", saved)
+            self.assertIn("clean_stop_rate", saved["metrics"])
+            self.assertGreaterEqual(len(saved["history"]), 2)
+
+            # JSONL custom pairs + CLI test.
+            jsonl_path = tmp_path / "chat.jsonl"
+            jsonl_lines = [
+                json.dumps({"prompt": f"User: Hi {i}\nBot:", "response": f"Hail {i}"})
+                for i in range(6)
+            ]
+            jsonl_path.write_text("\n".join(jsonl_lines), encoding="utf-8")
+            parsed = load_jsonl_pairs(jsonl_path)
+            self.assertEqual(len(parsed["train"]) + len(parsed["val"]), 6)
+
+            _reset_acc()
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "src/sft.py",
+                    "--init-from",
+                    str(base_ckpt),
+                    "--data",
+                    str(jsonl_path),
+                    "--data-path",
+                    tmp,
+                    "--device",
+                    "cpu",
+                    "--max-iters",
+                    "2",
+                    "--batch-size",
+                    "2",
+                    "--log-iters",
+                    "1",
+                    "--eval-iters",
+                    "1",
+                    "--eval-samples",
+                    "1",
+                ],
+            ):
+                sft_main()
+
+            runs = list_checkpoints(tmp_path)
+            sft_runs = [r for r in runs if r["stage"] == "sft"]
+            self.assertEqual(len(sft_runs), 2)
+            self.assertTrue(all(r["val_bpb"] is None for r in sft_runs))
+
+            with patch.object(
+                sys, "argv", ["src/sample.py", "--list", "--data-path", tmp]
+            ):
+                sample_main()
 
 
 if __name__ == "__main__":
