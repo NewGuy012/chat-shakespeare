@@ -52,20 +52,19 @@ What makes this magical is what emerges as a side effect. To get really good at 
 - Play formatting (`CHARACTER NAME:\nDialogue...`)
 - Poetic rhythm and dramatic tone
 
-### The 4-Stage Pipeline in This Repo
+### The Full Pipeline in This Repo
 
 ```mermaid
 flowchart LR
-    A["Raw Shakespeare Text"] --> B["1. Tokenize (tokenizer.py)"]
-    B --> C["Token IDs (.safetensors)"]
-    C --> D["2. GPT Model (model.py)"]
-    D --> E["3. Train Loop (train.py)"]
-    E --> F["Checkpoint (model.safetensors)"]
-    F --> G["4. Sample (sample.py)"]
-    G --> H["Generated Shakespeare"]
+    A["1. Configure (hyperparameters.py)"] --> B["2. Tokenize (tokenizer.py)"]
+    B -->|"tokens (.safetensors)"| C["3. Pretrain GPT (model.py + train.py)"]
+    C -->|"base checkpoint"| D["4. Post-Train CLI (sft.py → rl.py)"]
+    C -->|"base checkpoint"| E["5. Leaderboard & Load (train.py + main.py)"]
+    D -->|"SFT / RL checkpoint"| E
+    E --> F["6. Sample & X-Ray (sample.py + visualize.py)"]
 ```
 
-[`main.py`](../main.py) wires all four stages together inside an interactive [marimo](https://marimo.io) studio:
+[`main.py`](../main.py) connects configuration, tokenization, pretraining, checkpoint leaderboard loading, and interactive sampling/X-Ray inside a [marimo](https://marimo.io) studio, alongside optional CLI post-training:
 1. **Configure** — [`TrainConfig.auto()`](../src/hyperparameters.py#L597-L664) picks hardware-aware defaults for your CPU, Apple Silicon, or CUDA GPU (or points `--text-file` at your own `.txt` corpus).
 2. **Tokenize** — [`prepare_tokens()`](../src/tokenizer.py#L268-L291) downloads Tiny Shakespeare (or splits a custom text file) and tokenizes it once, reusing the cache on future runs.
 3. **Train** — [`ensure_checkpoint()`](../src/train.py#L525-L537) trains the model and saves a fingerprinted checkpoint with step-by-step loss history (or skips straight to the cache).
