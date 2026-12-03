@@ -49,6 +49,13 @@ from train import (
 from train import (
     main as train_main,
 )
+from visualize import (
+    attention_heatmap_chart,
+    format_leaderboard,
+    loss_curve_chart,
+    next_token_chart,
+    token_chips_html,
+)
 
 _DS = {
     "train": {
@@ -939,6 +946,78 @@ class PipelineTests(unittest.TestCase):
                 ),
             ):
                 sample_main()
+
+    def test_visualize_helpers(self) -> None:
+        empty_df = format_leaderboard([])
+        self.assertEqual(len(empty_df), 0)
+        self.assertIn("Val BPB", empty_df.columns)
+
+        df = format_leaderboard(
+            [
+                {
+                    "name": "run-a",
+                    "corpus": "tiny-shakespeare",
+                    "arch": "modern",
+                    "tokenizer": "bpe-1024",
+                    "params_m": 11.0158,
+                    "val_loss": 4.26341,
+                    "val_bpb": 2.7257,
+                    "train_loss": 0.62965,
+                    "max_iters": 3000,
+                }
+            ]
+        )
+        self.assertEqual(len(df), 1)
+        self.assertEqual(df.iloc[0]["Val BPB"], 2.726)
+
+        with self.assertRaises(ValueError):
+            loss_curve_chart([])
+        loss_spec = loss_curve_chart(
+            [
+                {
+                    "step": 0,
+                    "train_loss": 5.5,
+                    "val_loss": 5.6,
+                    "val_bpb": 3.1,
+                    "lr": 1e-4,
+                    "grad_norm": 1.2,
+                    "tok_per_s": 5000.0,
+                },
+                {
+                    "step": 10,
+                    "train_loss": 4.5,
+                    "val_loss": 4.8,
+                    "val_bpb": 2.7,
+                    "lr": 1e-3,
+                    "grad_norm": 0.9,
+                    "tok_per_s": 5200.0,
+                },
+            ]
+        ).to_dict()
+        self.assertIn("datasets", loss_spec)
+
+        html_out = token_chips_html([(1, "<script>"), (2, " \n")])
+        self.assertNotIn("<script>", html_out)
+        self.assertIn("&lt;script&gt;", html_out)
+        self.assertIn("␣↵", html_out)
+        self.assertIn("2 tokens", html_out)
+
+        prob_spec = next_token_chart(
+            [(5, 0.7), (6, 0.3)], lambda ids: {5: "bright", 6: " dark"}[ids[0]]
+        ).to_dict()
+        self.assertEqual(prob_spec["mark"]["type"], "bar")
+
+        attn = torch.softmax(torch.randn(2, 10, 10), dim=-1)
+        pieces = [(i, f"t{i}") for i in range(10)]
+        hm_spec = attention_heatmap_chart(
+            attn, pieces, head_idx=1, max_tokens=6
+        ).to_dict()
+        self.assertEqual(hm_spec["mark"]["type"], "rect")
+        datasets = next(iter(hm_spec["datasets"].values()))
+        self.assertEqual(len(datasets), 36)
+
+        with self.assertRaises(ValueError):
+            attention_heatmap_chart(attn, pieces, head_idx=5)
 
 
 if __name__ == "__main__":
