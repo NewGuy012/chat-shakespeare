@@ -456,6 +456,7 @@ def save_checkpoint(
     losses: dict[str, float] | None = None,
     checkpoint_dir: Path | None = None,
     history: list[dict[str, float | int]] | None = None,
+    extra_meta: dict[str, Any] | None = None,
 ) -> Path:
     """Save unwrapped safetensors weights and atomic JSON config via Accelerate."""
     target_dir = (
@@ -482,6 +483,8 @@ def save_checkpoint(
         }
         if history:
             meta["history"] = history
+        if extra_meta:
+            meta.update(extra_meta)
         write_json_atomic(target_dir / "config.json", meta)
     accelerator.wait_for_everyone()
     return target_dir
@@ -546,6 +549,36 @@ def _as_float(value: object) -> float | None:
     return None
 
 
+def _leaderboard_sort_key(row: dict[str, Any]) -> tuple[Any, ...]:
+    stage = row.get("stage", "pretrain")
+    if stage == "rl":
+        reward = row.get("reward")
+        return (
+            2,
+            0 if reward is not None else 1,
+            -(reward if reward is not None else -float("inf")),
+            row["name"],
+        )
+    if stage == "sft":
+        val_loss = row.get("val_loss")
+        return (
+            1,
+            0 if val_loss is not None else 1,
+            val_loss if val_loss is not None else float("inf"),
+            row["name"],
+        )
+    val_bpb = row.get("val_bpb")
+    val_loss = row.get("val_loss")
+    return (
+        0,
+        0 if val_bpb is not None else 1,
+        val_bpb if val_bpb is not None else float("inf"),
+        0 if val_loss is not None else 1,
+        val_loss if val_loss is not None else float("inf"),
+        row["name"],
+    )
+
+
 def list_checkpoints(data_path: Path) -> list[dict[str, Any]]:
     """Scan data_path/checkpoints for valid runs and return sorted leaderboard entries."""
     checkpoints_dir = Path(data_path) / "checkpoints"
@@ -568,13 +601,18 @@ def list_checkpoints(data_path: Path) -> list[dict[str, Any]]:
         except TypeError, ValueError:
             continue
 
+        raw_stage = saved.get("stage", "pretrain")
+        stage = raw_stage if isinstance(raw_stage, str) and raw_stage else "pretrain"
         losses = saved.get("losses")
         loss_map = losses if isinstance(losses, dict) else {}
         train_loss = _as_float(loss_map.get("train"))
         val_loss = _as_float(loss_map.get("val"))
         val_bpb = _as_float(loss_map.get("val_bpb"))
-        if val_bpb is None and val_loss is not None:
+        if stage == "pretrain" and val_bpb is None and val_loss is not None:
             val_bpb = compute_bpb(val_loss, cfg.meta_path, cfg.val_path)
+
+        metrics = saved.get("metrics")
+        metric_map = metrics if isinstance(metrics, dict) else {}
 
         num_params = saved.get("num_params")
         resolved_params = (
@@ -588,6 +626,7 @@ def list_checkpoints(data_path: Path) -> list[dict[str, Any]]:
             {
                 "name": ckpt_dir.name,
                 "path": ckpt_dir,
+                "stage": stage,
                 "corpus": cfg.corpus_id or "tiny-shakespeare",
                 "arch": cfg.arch,
                 "init_from": str(saved.get("init_from", cfg.init_from)),
@@ -605,19 +644,16 @@ def list_checkpoints(data_path: Path) -> list[dict[str, Any]]:
                 "train_loss": train_loss,
                 "val_loss": val_loss,
                 "val_bpb": val_bpb,
+                "reward": _as_float(metric_map.get("reward")),
+                "clean_stop_rate": _as_float(metric_map.get("clean_stop_rate")),
+                "no_leak_rate": _as_float(metric_map.get("no_leak_rate")),
+                "two_line_rate": _as_float(metric_map.get("two_line_rate")),
+                "rhyme_rate": _as_float(metric_map.get("rhyme_rate")),
                 "has_history": isinstance(history, list) and len(history) > 0,
             }
         )
 
-    entries.sort(
-        key=lambda r: (
-            0 if r["val_bpb"] is not None else 1,
-            r["val_bpb"] if r["val_bpb"] is not None else float("inf"),
-            0 if r["val_loss"] is not None else 1,
-            r["val_loss"] if r["val_loss"] is not None else float("inf"),
-            r["name"],
-        )
-    )
+    entries.sort(key=_leaderboard_sort_key)
     return entries
 
 

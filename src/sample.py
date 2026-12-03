@@ -254,22 +254,27 @@ def _print_leaderboard(data_path: Path) -> None:
     if not runs:
         print(f"No checkpoints found in {data_path / 'checkpoints'}")
         return
-    header = f"{'#':>2}  {'Checkpoint':<44} {'Corpus':<18} {'Arch':<6} {'Tok':<9} {'Params':>7} {'ValLoss':>8} {'ValBPB':>7} {'Iters':>6}"
+    header = (
+        f"{'#':>2}  {'Checkpoint':<40} {'Stage':<8} {'Corpus':<16} {'Arch':<6} "
+        f"{'Tok':<8} {'Params':>7} {'ValLoss':>8} {'ValBPB':>7} {'Reward':>7} {'Iters':>6}"
+    )
     print(header)
     print("-" * len(header))
     for idx, run in enumerate(runs, start=1):
         params_s = f"{run['params_m']:.2f}M" if run["params_m"] is not None else "-"
         val_s = f"{run['val_loss']:.4f}" if run["val_loss"] is not None else "-"
         bpb_s = f"{run['val_bpb']:.3f}" if run["val_bpb"] is not None else "-"
+        rew_s = f"{run['reward']:.3f}" if run.get("reward") is not None else "-"
         name = run["name"]
-        if len(name) > 44:
-            name = name[:41] + "..."
+        if len(name) > 40:
+            name = name[:37] + "..."
         corpus = run["corpus"]
-        if len(corpus) > 18:
-            corpus = corpus[:15] + "..."
+        if len(corpus) > 16:
+            corpus = corpus[:13] + "..."
+        stage = str(run.get("stage", "pretrain"))[:8]
         print(
-            f"{idx:>2}  {name:<44} {corpus:<18} {run['arch']:<6} "
-            f"{run['tokenizer']:<9} {params_s:>7} {val_s:>8} {bpb_s:>7} {run['max_iters']:>6}"
+            f"{idx:>2}  {name:<40} {stage:<8} {corpus:<16} {run['arch']:<6} "
+            f"{run['tokenizer']:<8} {params_s:>7} {val_s:>8} {bpb_s:>7} {rew_s:>7} {run['max_iters']:>6}"
         )
 
 
