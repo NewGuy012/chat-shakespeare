@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import tempfile
 import unittest
@@ -20,12 +21,16 @@ from hyperparameters import GPT2_VOCAB_SIZE, TrainConfig
 from model import GPT, Block, GPTConfig, KVCache, RMSNorm
 from sample import SampleConfig, sample
 from tokenizer import (
+    compute_bpb,
+    get_eot_token_id,
+    load_text_file,
     load_tokenizer,
     prepare_tokens,
     save_tokens,
     tokenize_bpe,
     tokenize_char,
     tokenize_gpt2,
+    tokenize_pieces,
     tokens_ready,
 )
 from train import (
@@ -35,6 +40,7 @@ from train import (
     ensure_checkpoint,
     get_lr,
     initialize_model,
+    list_checkpoints,
     load_checkpoint,
     save_checkpoint,
     train,
@@ -574,6 +580,151 @@ class PipelineTests(unittest.TestCase):
             )
             self.assertEqual(len(texts), 2)
             self.assertTrue(all(t.startswith("First") for t in texts))
+
+    def test_text_file_bpb_history_and_leaderboard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            corpus = tmp_path / "my_book.txt"
+            corpus.write_text(
+                (
+                    "ROMEO:\nO, she doth teach the torches to burn bright!\n"
+                    "JULIET:\nGood night, good night! Parting is such sweet sorrow.\n"
+                )
+                * 20,
+                encoding="utf-8",
+            )
+
+            split_ds = load_text_file(corpus)
+            self.assertEqual(len(split_ds["train"]["text"]), 1)
+            self.assertEqual(len(split_ds["test"]["text"]), 1)
+            self.assertTrue(split_ds["train"]["text"][0].endswith("\n"))
+
+            empty_file = tmp_path / "empty.txt"
+            empty_file.write_text("   \n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_text_file(empty_file)
+
+            argv = [
+                "src/train.py",
+                "--device",
+                "cpu",
+                "--data-path",
+                tmp,
+                "--text-file",
+                str(corpus),
+                "--block-size",
+                "8",
+                "--batch-size",
+                "2",
+                "--grad-accum",
+                "1",
+                "--max-iters",
+                "3",
+                "--log-iters",
+                "1",
+                "--eval-iters",
+                "1",
+            ]
+            with patch.object(sys, "argv", argv):
+                train_main()
+
+            cfg = TrainConfig.auto(
+                "cpu",
+                data_path=tmp_path,
+                text_file=corpus,
+                block_size=8,
+                batch_size=2,
+                gradient_accumulation_steps=1,
+                max_iters=3,
+                log_iters=1,
+                eval_iters=1,
+            )
+            self.assertIsNotNone(cfg.corpus_id)
+            assert cfg.corpus_id is not None
+            self.assertIn(cfg.corpus_id, cfg.token_dir.parts)
+            self.assertTrue(checkpoint_ready(cfg))
+
+            # Saved config.json omits local host text_file/data_path, includes history & num_params.
+            saved_cfg = json.loads(
+                (cfg.checkpoint_dir / "config.json").read_text(encoding="utf-8")
+            )
+            self.assertNotIn("text_file", saved_cfg)
+            self.assertNotIn("data_path", saved_cfg)
+            self.assertEqual(saved_cfg["corpus_id"], cfg.corpus_id)
+            self.assertIsInstance(saved_cfg["num_params"], int)
+            self.assertEqual(len(saved_cfg["history"]), 3)
+            self.assertIn("val_bpb", saved_cfg["losses"])
+
+            # Inheriting corpus_id when continuing from checkpoint, or overriding with new text_file.
+            cont_cfg = TrainConfig.auto(
+                "cpu", data_path=tmp_path, init_from=str(cfg.checkpoint_dir)
+            )
+            self.assertEqual(cont_cfg.corpus_id, cfg.corpus_id)
+
+            corpus.write_text(
+                corpus.read_text(encoding="utf-8") + "Extra line.\n", encoding="utf-8"
+            )
+            edited_cfg = _tiny_cfg(tmp, text_file=corpus)
+            self.assertNotEqual(edited_cfg.corpus_id, cfg.corpus_id)
+
+            # Missing custom-corpus cache without --text-file fails explicitly.
+            missing_custom = _tiny_cfg(tmp, corpus_id="deleted-1234567890ab")
+            with self.assertRaises(FileNotFoundError):
+                prepare_tokens(missing_custom)
+
+            # Path traversal in corpus_id is rejected.
+            for bad_id in ("../escape", "..", "a/b", "bad id"):
+                with self.assertRaises(ValueError):
+                    TrainConfig.from_dict({"corpus_id": bad_id})
+
+            # BPB math & legacy meta.json fallback (missing val_bytes/val_tokens).
+            meta = json.loads(cfg.meta_path.read_text(encoding="utf-8"))
+            expected_bpb = (4.0 / math.log(2.0)) * (
+                meta["val_tokens"] / meta["val_bytes"]
+            )
+            self.assertAlmostEqual(
+                compute_bpb(4.0, cfg.meta_path, cfg.val_path) or 0.0,
+                expected_bpb,
+                places=6,
+            )
+            legacy_meta = {
+                k: v
+                for k, v in meta.items()
+                if k not in {"val_bytes", "val_tokens", "eot_token_id"}
+            }
+            cfg.meta_path.write_text(json.dumps(legacy_meta), encoding="utf-8")
+            self.assertAlmostEqual(
+                compute_bpb(4.0, cfg.meta_path, cfg.val_path) or 0.0,
+                expected_bpb,
+                places=6,
+            )
+            self.assertIsNotNone(get_eot_token_id(cfg.meta_path))
+            self.assertIsNotNone(get_eot_token_id(None))
+            pieces = tokenize_pieces("ROMEO:\n", cfg.meta_path)
+            self.assertEqual("".join(piece for _, piece in pieces), "ROMEO:\n")
+
+            # Add a second checkpoint with lower val_bpb and verify leaderboard sorting.
+            _reset_acc()
+            char_cfg = _tiny_cfg(tmp, tokenizer="char", max_iters=2, log_iters=1)
+            with patch("tokenizer.download", return_value=_DS):
+                prepare_tokens(char_cfg)
+            self.assertIsNone(get_eot_token_id(char_cfg.meta_path))
+            acc, m, _ = train(char_cfg)
+            save_checkpoint(
+                char_cfg,
+                acc,
+                m,
+                losses={"train": 1.0, "val": 0.5},
+            )
+            # Corrupt dir should be ignored by list_checkpoints.
+            (tmp_path / "checkpoints" / "broken").mkdir(parents=True)
+
+            runs = list_checkpoints(tmp_path)
+            self.assertEqual(len(runs), 2)
+            self.assertEqual(runs[0]["name"], char_cfg.checkpoint_name)
+            self.assertEqual(runs[1]["name"], cfg.checkpoint_name)
+            self.assertEqual(runs[1]["corpus"], cfg.corpus_id)
+            self.assertTrue(runs[1]["has_history"])
 
 
 if __name__ == "__main__":

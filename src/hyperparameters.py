@@ -15,6 +15,7 @@ import torch
 from safetensors import SafetensorError, safe_open
 
 _DEFAULT_ROOT = Path(__file__).resolve().parent.parent
+_SAFE_CORPUS_ID_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 VALID_DEVICES = ("cpu", "mps", "cuda")
 VALID_PRECISIONS = ("no", "fp16", "bf16")
 VALID_ARCHS = ("modern", "gpt2")
@@ -190,6 +191,26 @@ def _slug_part(value: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "-", value).strip("-") or "ckpt"
 
 
+def file_sha256(path: Path) -> str:
+    """Compute hex SHA-256 digest of a file using streaming 64 KB chunks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(65536):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _validate_corpus_id(corpus_id: str) -> str:
+    if (
+        not isinstance(corpus_id, str)
+        or not corpus_id
+        or corpus_id in {".", ".."}
+        or not _SAFE_CORPUS_ID_RE.fullmatch(corpus_id)
+    ):
+        raise ValueError(f"Invalid corpus_id {corpus_id!r}")
+    return corpus_id
+
+
 def _detect_device() -> str:
     if os.environ.get("ACCELERATE_USE_CPU", "").lower() == "true":
         return "cpu"
@@ -251,6 +272,8 @@ class TrainConfig:
     """Hyperparameters, paths, and Accelerate runtime settings for GPT training."""
 
     data_path: Path = field(default_factory=lambda: _DEFAULT_ROOT / "data")
+    text_file: Path | None = None
+    corpus_id: str | None = None
     batch_size: int = 16
     block_size: int = 128
     vocab_size: int = DEFAULT_BPE_VOCAB_SIZE
@@ -284,6 +307,17 @@ class TrainConfig:
 
     def __post_init__(self) -> None:
         self.data_path = Path(self.data_path)
+        if self.text_file is not None:
+            self.text_file = Path(self.text_file)
+            if not self.text_file.is_file():
+                raise FileNotFoundError(f"Text file not found: {self.text_file}")
+            if self.corpus_id is None:
+                self.corpus_id = (
+                    f"{_slug_part(self.text_file.stem)}-"
+                    f"{file_sha256(self.text_file)[:12]}"
+                )
+        if self.corpus_id is not None:
+            _validate_corpus_id(self.corpus_id)
         for name, allowed in (
             ("device", VALID_DEVICES),
             ("mixed_precision", VALID_PRECISIONS),
@@ -367,6 +401,8 @@ class TrainConfig:
         name = (
             f"bpe-{self.bpe_vocab_size}" if self.tokenizer == "bpe" else self.tokenizer
         )
+        if self.corpus_id is not None:
+            return self.data_path / "tokens" / self.corpus_id / name
         return self.data_path / "tokens" / name
 
     @property
@@ -414,6 +450,8 @@ class TrainConfig:
             "mixed_precision": self.mixed_precision,
             "seed": None if self.seed is None else int(self.seed),
         }
+        if self.corpus_id is not None:
+            payload["corpus_id"] = self.corpus_id
         if self.early_stopping_patience > 0:
             payload["early_stopping_patience"] = int(self.early_stopping_patience)
         if self.init_from == "scratch":
@@ -445,14 +483,17 @@ class TrainConfig:
         tok_label = (
             f"bpe{self.bpe_vocab_size}" if self.tokenizer == "bpe" else self.tokenizer
         )
+        corpus_prefix = f"{_slug_part(self.corpus_id)}-" if self.corpus_id else ""
         if self.init_from == "scratch":
-            prefix = f"scratch-{self.arch}-{tok_label}-{self.n_layer}l{self.n_embd}d-b{block_size}"
+            prefix = f"{corpus_prefix}scratch-{self.arch}-{tok_label}-{self.n_layer}l{self.n_embd}d-b{block_size}"
         elif self.init_from in PRETRAINED_CONFIGS:
-            prefix = f"{self.init_from}-{tok_label}-b{block_size}"
+            prefix = f"{corpus_prefix}{self.init_from}-{tok_label}-b{block_size}"
         else:
-            prefix = (
-                f"{_slug_part(Path(self.init_from).name)}-{tok_label}-b{block_size}"
-            )
+            init_name = _slug_part(Path(self.init_from).name)
+            if corpus_prefix and init_name.startswith(corpus_prefix):
+                prefix = f"{init_name}-{tok_label}-b{block_size}"
+            else:
+                prefix = f"{corpus_prefix}{init_name}-{tok_label}-b{block_size}"
         return f"{prefix}-{self.fingerprint()[:12]}"
 
     @property
@@ -476,7 +517,11 @@ class TrainConfig:
         }
 
     def to_dict(self) -> dict[str, Any]:
-        out = {k: v for k, v in asdict(self).items() if k != "data_path"}
+        out = {
+            k: v for k, v in asdict(self).items() if k not in {"data_path", "text_file"}
+        }
+        if out.get("corpus_id") is None:
+            out.pop("corpus_id", None)
         if out["init_from"] != "scratch" and out["init_from"] not in PRETRAINED_CONFIGS:
             out["init_from"] = Path(str(out["init_from"])).name
         return out
@@ -523,6 +568,13 @@ class TrainConfig:
             else None
         )
         if init_from is not None:
+            if (
+                "text_file" not in overrides
+                and "corpus_id" not in overrides
+                and ckpt_cfg is not None
+                and ckpt_cfg.get("corpus_id") is not None
+            ):
+                preset["corpus_id"] = ckpt_cfg["corpus_id"]
             if "arch" not in overrides:
                 preset["arch"] = _infer_arch(init_from, ckpt_cfg)
             if "tokenizer" not in overrides:

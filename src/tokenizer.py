@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import tempfile
@@ -11,6 +12,7 @@ from typing import Any
 import tiktoken
 import torch
 from datasets import DatasetDict, load_dataset, load_from_disk
+from safetensors import SafetensorError, safe_open
 from safetensors.torch import save_file
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
@@ -34,6 +36,44 @@ _BPE_TOKENIZER_FILE = "tokenizer.json"
 @lru_cache(maxsize=1)
 def _gpt2_encoding() -> tiktoken.Encoding:
     return tiktoken.get_encoding("gpt2")
+
+
+def _utf8_bytes(items: list[str]) -> int:
+    return sum(len(text.encode("utf-8")) for text in items)
+
+
+def load_text_file(
+    path: Path, val_fraction: float = 0.1
+) -> dict[str, dict[str, list[str]]]:
+    """Load a UTF-8 text file and split into train/test splits near a newline."""
+    if not 0.0 < val_fraction < 1.0:
+        raise ValueError(f"val_fraction must be in (0, 1), got {val_fraction}")
+    text = Path(path).read_text(encoding="utf-8")
+    if not text.strip():
+        raise ValueError(f"Text file is empty: {path}")
+    if len(text) < 2:
+        raise ValueError(f"Text file is too short to split into train/val: {path}")
+
+    split_idx = max(1, min(len(text) - 1, int(len(text) * (1.0 - val_fraction))))
+    lo = max(1, split_idx - 256)
+    hi = min(len(text) - 1, split_idx + 256)
+    nl_after = text.find("\n", split_idx, hi)
+    nl_before = text.rfind("\n", lo, split_idx)
+    if nl_after != -1 and nl_before != -1:
+        split_idx = (
+            nl_after + 1
+            if (nl_after - split_idx) <= (split_idx - nl_before)
+            else nl_before + 1
+        )
+    elif nl_after != -1:
+        split_idx = nl_after + 1
+    elif nl_before != -1:
+        split_idx = nl_before + 1
+    split_idx = max(1, min(len(text) - 1, split_idx))
+    return {
+        "train": {"text": [text[:split_idx]]},
+        "test": {"text": [text[split_idx:]]},
+    }
 
 
 def _split_texts(ds: DatasetDict | dict[str, Any]) -> tuple[list[str], list[str]]:
@@ -83,10 +123,20 @@ def tokenize_char(
     val_text = "".join(val_items)
     chars = sorted(set(train_text + val_text))
     stoi = {c: i for i, c in enumerate(chars)}
+    train_ids = [stoi[c] for c in train_text]
+    val_ids = [stoi[c] for c in val_text]
     print(f"\nTokenize text (char): vocab_size={len(chars):,}")
     return (
-        {"train": [stoi[c] for c in train_text], "val": [stoi[c] for c in val_text]},
-        {"tokenizer": "char", "vocab_size": len(chars), "chars": "".join(chars)},
+        {"train": train_ids, "val": val_ids},
+        {
+            "tokenizer": "char",
+            "vocab_size": len(chars),
+            "chars": "".join(chars),
+            "train_bytes": _utf8_bytes(train_items),
+            "val_bytes": _utf8_bytes(val_items),
+            "train_tokens": len(train_ids),
+            "val_tokens": len(val_ids),
+        },
     )
 
 
@@ -119,15 +169,22 @@ def tokenize_bpe(
         return ids
 
     actual_vocab_size = tok.get_vocab_size()
+    train_ids = encode_split(train_items)
+    val_ids = encode_split(val_items)
     print(
         f"\nTokenize text (bpe): vocab_size={actual_vocab_size:,} (target={vocab_size:,})"
     )
     return (
-        {"train": encode_split(train_items), "val": encode_split(val_items)},
+        {"train": train_ids, "val": val_ids},
         {
             "tokenizer": "bpe",
             "vocab_size": actual_vocab_size,
             "bpe_vocab_size": vocab_size,
+            "eot_token_id": eot_id,
+            "train_bytes": _utf8_bytes(train_items),
+            "val_bytes": _utf8_bytes(val_items),
+            "train_tokens": len(train_ids),
+            "val_tokens": len(val_ids),
         },
         tok,
     )
@@ -147,10 +204,20 @@ def tokenize_gpt2(
             ids.append(enc.eot_token)
         return ids
 
+    train_ids = encode_split(train_items)
+    val_ids = encode_split(val_items)
     print(f"\nTokenize text (gpt2): vocab_size={enc.n_vocab:,}")
     return (
-        {"train": encode_split(train_items), "val": encode_split(val_items)},
-        {"tokenizer": "gpt2", "vocab_size": enc.n_vocab},
+        {"train": train_ids, "val": val_ids},
+        {
+            "tokenizer": "gpt2",
+            "vocab_size": enc.n_vocab,
+            "eot_token_id": enc.eot_token,
+            "train_bytes": _utf8_bytes(train_items),
+            "val_bytes": _utf8_bytes(val_items),
+            "train_tokens": len(train_ids),
+            "val_tokens": len(val_ids),
+        },
     )
 
 
@@ -196,12 +263,20 @@ def tokens_ready(config: TrainConfig) -> bool:
 
 
 def prepare_tokens(config: TrainConfig, overwrite: bool = False) -> Path:
-    """Download and tokenize dataset into config.token_dir unless already cached."""
+    """Download/load corpus and tokenize into config.token_dir unless already cached."""
     if not overwrite and tokens_ready(config):
         print(f"Using cached {config.tokenizer} tokens: {config.token_dir}")
         return config.token_dir
 
-    ds = download(config)
+    ds: DatasetDict | dict[str, Any]
+    if config.text_file is not None:
+        ds = load_text_file(config.text_file)
+    elif config.corpus_id is not None:
+        raise FileNotFoundError(
+            f"Cached tokens missing for corpus_id={config.corpus_id!r}; pass --text-file to re-tokenize"
+        )
+    else:
+        ds = download(config)
     bpe_tok: Tokenizer | None = None
     if config.tokenizer == "bpe":
         tokenized, meta, bpe_tok = tokenize_bpe(ds, config.bpe_vocab_size)
@@ -261,3 +336,76 @@ def load_tokenizer(
         return enc.encode(text, allowed_special={_EOT_TOKEN})
 
     return enc.n_vocab, encode_gpt2, enc.decode
+
+
+def get_eot_token_id(meta_path: Path | None = None) -> int | None:
+    """Return the <|endoftext|> token ID for the configured tokenizer, or None for char."""
+    if meta_path is None:
+        return _gpt2_encoding().eot_token
+    meta = read_json_dict(meta_path)
+    tok_kind = meta.get("tokenizer")
+    if tok_kind == "char":
+        return None
+    if tok_kind == "gpt2":
+        return _gpt2_encoding().eot_token
+    if tok_kind == "bpe":
+        eot_id = meta.get("eot_token_id")
+        if is_int(eot_id):
+            return eot_id
+        tok = Tokenizer.from_file(str(meta_path.parent / _BPE_TOKENIZER_FILE))
+        return tok.token_to_id(_EOT_TOKEN)
+    raise ValueError(f"Unsupported tokenizer {tok_kind!r} in {meta_path}")
+
+
+def compute_bpb(
+    val_loss: float,
+    meta_path: Path | None,
+    val_path: Path | None = None,
+) -> float | None:
+    """Convert mean cross-entropy val loss (nats/token) into bits-per-byte (BPB)."""
+    if not math.isfinite(val_loss):
+        return None
+    meta = read_json(meta_path) if meta_path is not None else None
+    if meta is not None:
+        val_bytes = meta.get("val_bytes")
+        val_tokens = meta.get("val_tokens")
+        if (
+            is_int(val_bytes)
+            and is_int(val_tokens)
+            and val_bytes > 0
+            and val_tokens > 0
+        ):
+            return (val_loss / math.log(2.0)) * (val_tokens / val_bytes)
+
+    if val_path is None or not val_path.is_file():
+        return None
+    if meta_path is not None and meta is None:
+        return None
+    try:
+        with safe_open(str(val_path), framework="pt", device="cpu") as f:
+            if "val" not in set(f.keys()):
+                return None
+            val_tensor = f.get_tensor("val")
+    except OSError, SafetensorError:
+        return None
+    n_tokens = int(val_tensor.numel())
+    if n_tokens <= 0 or n_tokens > 2_000_000:
+        return None
+    try:
+        _, _, decode = load_tokenizer(meta_path)
+        eot_id = get_eot_token_id(meta_path)
+    except OSError, ValueError:
+        return None
+    ids = val_tensor.tolist()
+    if eot_id is not None:
+        ids = [tid for tid in ids if tid != eot_id]
+    n_bytes = len(decode(ids).encode("utf-8"))
+    if n_bytes <= 0:
+        return None
+    return (val_loss / math.log(2.0)) * (n_tokens / n_bytes)
+
+
+def tokenize_pieces(text: str, meta_path: Path | None = None) -> list[tuple[int, str]]:
+    """Return (token_id, decoded_piece) pairs for each token in text."""
+    _, encode, decode = load_tokenizer(meta_path)
+    return [(tid, decode([tid])) for tid in encode(text)]

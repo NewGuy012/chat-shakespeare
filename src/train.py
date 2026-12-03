@@ -6,6 +6,7 @@ import os
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import torch
 from accelerate import Accelerator
@@ -17,7 +18,7 @@ from accelerate.utils import (
     TorchDynamoPlugin,
     set_seed,
 )
-from safetensors import safe_open
+from safetensors import SafetensorError, safe_open
 from safetensors.torch import load_model
 
 from hyperparameters import (
@@ -38,7 +39,7 @@ from hyperparameters import (
     write_json_atomic,
 )
 from model import GPT, GPTConfig
-from tokenizer import prepare_tokens
+from tokenizer import compute_bpb, prepare_tokens
 
 _MAX_DEVICE_TOKENS_BYTES = 256 * 1024 * 1024
 
@@ -311,6 +312,7 @@ def estimate_loss(
 def train(
     config: TrainConfig,
     accelerator: Accelerator | None = None,
+    history: list[dict[str, float | int]] | None = None,
 ) -> tuple[Accelerator, torch.nn.Module, dict[str, float]]:
     """Train GPT with Hugging Face Accelerate across CPU, MPS, or single/multi-GPU."""
     accelerator = accelerator or build_accelerator(config)
@@ -375,7 +377,12 @@ def train(
                 model,
                 {"train": train_source, "val": val_source},
             )
+            val_bpb = compute_bpb(losses["val"], config.meta_path, config.val_path)
+            if val_bpb is not None:
+                losses["val_bpb"] = val_bpb
+            bpb_msg = f", val bpb {val_bpb:.3f}" if val_bpb is not None else ""
             timing = ""
+            tok_per_s: float | None = None
             if iter_num > 0:
                 steps = iter_num - last_log_iter
                 ms_per_iter = dt / steps * 1000.0
@@ -389,8 +396,21 @@ def train(
                 timing = f", {ms_per_iter:.1f} ms/iter, {tok_per_s:,.0f} tok/s"
             accelerator.print(
                 f"\tStep {iter_num}: train loss {losses['train']:.4f}, "
-                f"val loss {losses['val']:.4f}, norm {norm:.4f}{timing}"
+                f"val loss {losses['val']:.4f}{bpb_msg}, norm {norm:.4f}{timing}"
             )
+            if history is not None and accelerator.is_main_process:
+                entry: dict[str, float | int] = {
+                    "step": iter_num,
+                    "train_loss": losses["train"],
+                    "val_loss": losses["val"],
+                    "lr": get_lr(config, iter_num),
+                    "grad_norm": norm,
+                }
+                if val_bpb is not None:
+                    entry["val_bpb"] = val_bpb
+                if tok_per_s is not None:
+                    entry["tok_per_s"] = round(tok_per_s, 1)
+                history.append(entry)
 
             if config.early_stopping_patience > 0:
                 val_loss = losses["val"]
@@ -435,6 +455,7 @@ def save_checkpoint(
     model: torch.nn.Module,
     losses: dict[str, float] | None = None,
     checkpoint_dir: Path | None = None,
+    history: list[dict[str, float | int]] | None = None,
 ) -> Path:
     """Save unwrapped safetensors weights and atomic JSON config via Accelerate."""
     target_dir = (
@@ -448,11 +469,19 @@ def save_checkpoint(
     accelerator.save_model(unwrapped, target_dir, safe_serialization=True)
     accelerator.wait_for_everyone()
     if accelerator.is_main_process:
-        meta = {
+        num_params = (
+            unwrapped.get_num_params()
+            if isinstance(unwrapped, GPT)
+            else sum(p.numel() for p in unwrapped.parameters())
+        )
+        meta: dict[str, Any] = {
             **config.to_dict(),
             "fingerprint": config.fingerprint(),
+            "num_params": num_params,
             "losses": losses or {},
         }
+        if history:
+            meta["history"] = history
         write_json_atomic(target_dir / "config.json", meta)
     accelerator.wait_for_everyone()
     return target_dir
@@ -493,8 +522,103 @@ def ensure_checkpoint(
             print(msg)
         return config.checkpoint_dir
 
-    acc, model, losses = train(config, accelerator=accelerator)
-    return save_checkpoint(config, acc, model, losses)
+    history: list[dict[str, float | int]] = []
+    acc, model, losses = train(config, accelerator=accelerator, history=history)
+    return save_checkpoint(config, acc, model, losses, history=history)
+
+
+def _count_safetensors_params(weights_file: Path, arch: str) -> int | None:
+    try:
+        with safe_open(str(weights_file), framework="pt", device="cpu") as f:
+            total = 0
+            for key in list(f.keys()):
+                if arch == "gpt2" and key.endswith(".wpe.weight"):
+                    continue
+                total += math.prod(f.get_slice(key).get_shape())
+            return total
+    except OSError, SafetensorError:
+        return None
+
+
+def _as_float(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def list_checkpoints(data_path: Path) -> list[dict[str, Any]]:
+    """Scan data_path/checkpoints for valid runs and return sorted leaderboard entries."""
+    checkpoints_dir = Path(data_path) / "checkpoints"
+    if not checkpoints_dir.is_dir():
+        return []
+
+    entries: list[dict[str, Any]] = []
+    for ckpt_dir in sorted(checkpoints_dir.iterdir()):
+        if not ckpt_dir.is_dir():
+            continue
+        weights_file = ckpt_dir / "model.safetensors"
+        saved = read_json(ckpt_dir / "config.json")
+        arch = infer_arch_from_weights(weights_file)
+        if saved is None or arch is None:
+            continue
+        try:
+            cfg = TrainConfig.from_dict(
+                {**saved, "arch": arch, "data_path": Path(data_path)}
+            )
+        except TypeError, ValueError:
+            continue
+
+        losses = saved.get("losses")
+        loss_map = losses if isinstance(losses, dict) else {}
+        train_loss = _as_float(loss_map.get("train"))
+        val_loss = _as_float(loss_map.get("val"))
+        val_bpb = _as_float(loss_map.get("val_bpb"))
+        if val_bpb is None and val_loss is not None:
+            val_bpb = compute_bpb(val_loss, cfg.meta_path, cfg.val_path)
+
+        num_params = saved.get("num_params")
+        resolved_params = (
+            num_params
+            if is_int(num_params)
+            else _count_safetensors_params(weights_file, cfg.arch)
+        )
+        history = saved.get("history")
+
+        entries.append(
+            {
+                "name": ckpt_dir.name,
+                "path": ckpt_dir,
+                "corpus": cfg.corpus_id or "tiny-shakespeare",
+                "arch": cfg.arch,
+                "init_from": str(saved.get("init_from", cfg.init_from)),
+                "tokenizer": (
+                    f"bpe-{cfg.bpe_vocab_size}"
+                    if cfg.tokenizer == "bpe"
+                    else cfg.tokenizer
+                ),
+                "params": resolved_params,
+                "params_m": (resolved_params / 1e6)
+                if resolved_params is not None
+                else None,
+                "block_size": cfg.block_size,
+                "max_iters": cfg.max_iters,
+                "train_loss": train_loss,
+                "val_loss": val_loss,
+                "val_bpb": val_bpb,
+                "has_history": isinstance(history, list) and len(history) > 0,
+            }
+        )
+
+    entries.sort(
+        key=lambda r: (
+            0 if r["val_bpb"] is not None else 1,
+            r["val_bpb"] if r["val_bpb"] is not None else float("inf"),
+            0 if r["val_loss"] is not None else 1,
+            r["val_loss"] if r["val_loss"] is not None else float("inf"),
+            r["name"],
+        )
+    )
+    return entries
 
 
 def main() -> None:
@@ -511,13 +635,18 @@ def main() -> None:
     parser.add_argument("--block-size", type=int, default=None)
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--max-iters", type=int, default=None)
+    parser.add_argument("--log-iters", type=int, default=None)
+    parser.add_argument("--eval-iters", type=int, default=None)
     parser.add_argument("--compile-mode", choices=VALID_COMPILE_MODES, default=None)
     parser.add_argument("--no-compile", action="store_true")
     parser.add_argument("--early-stopping", type=int, default=None)
+    parser.add_argument("--text-file", type=Path, default=None)
     parser.add_argument("--data-path", type=Path, default=None)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
 
+    if args.text_file is not None and not args.text_file.is_file():
+        parser.error(f"Text file not found: {args.text_file}")
     if (
         args.init_from != "scratch"
         and args.init_from not in PRETRAINED_CONFIGS
@@ -534,8 +663,11 @@ def main() -> None:
         "block_size": "block_size",
         "lr": "learning_rate",
         "max_iters": "max_iters",
+        "log_iters": "log_iters",
+        "eval_iters": "eval_iters",
         "compile_mode": "compile_mode",
         "early_stopping": "early_stopping_patience",
+        "text_file": "text_file",
         "data_path": "data_path",
     }
     overrides: dict[str, object] = {"init_from": args.init_from}
