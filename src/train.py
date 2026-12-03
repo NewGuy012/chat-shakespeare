@@ -32,6 +32,7 @@ from hyperparameters import (
     TrainConfig,
     as_float,
     atomic_path,
+    eval_mode,
     infer_arch_from_weights,
     is_int,
     pad_vocab_size,
@@ -46,11 +47,18 @@ from tokenizer import compute_bpb, prepare_tokens
 _MAX_DEVICE_TOKENS_BYTES = 256 * 1024 * 1024
 
 
-def _sync_device(device: torch.device) -> None:
+def sync_device(device: torch.device) -> None:
     if device.type == "cuda":
         torch.cuda.synchronize()
     elif device.type == "mps" and hasattr(torch, "mps"):
         torch.mps.synchronize()
+
+
+def log_message(msg: str, accelerator: Accelerator | None = None) -> None:
+    if accelerator is not None:
+        accelerator.print(msg)
+    else:
+        print(msg)
 
 
 def build_accelerator(config: TrainConfig) -> Accelerator:
@@ -170,6 +178,10 @@ def _build_batcher(
     file_path = config.train_path if split == "train" else config.val_path
     with safe_open(file_path, framework="pt", device="cpu") as f:
         data = f.get_tensor(split)
+    if data.ndim != 1:
+        raise ValueError(
+            f"Expected 1D token tensor in {file_path}, got shape {tuple(data.shape)}"
+        )
     seed = (
         None
         if config.seed is None
@@ -297,9 +309,7 @@ def estimate_loss(
 ) -> dict[str, float]:
     """Evaluate mean cross-entropy loss across train and val batchers."""
     out: dict[str, float] = {}
-    was_training = model.training
-    model.eval()
-    try:
+    with eval_mode(model):
         for split, loader in loaders.items():
             batch_losses: list[torch.Tensor] = []
             for x, y in loader.iter_eval(config.eval_iters):
@@ -308,9 +318,6 @@ def estimate_loss(
                 batch_losses.append(loss.detach())
             local_mean = torch.stack(batch_losses).mean()
             out[split] = float(accelerator.reduce(local_mean, reduction="mean").item())
-    finally:
-        if was_training:
-            model.train()
     return out
 
 
@@ -349,7 +356,7 @@ def train(
     improved_last = False
 
     model.train()
-    _sync_device(accelerator.device)
+    sync_device(accelerator.device)
     t_log = time.perf_counter()
     last_log_iter = 0
 
@@ -373,7 +380,7 @@ def train(
             optimizer.zero_grad(set_to_none=True)
 
         if iter_num % config.log_iters == 0 or iter_num == config.max_iters - 1:
-            _sync_device(accelerator.device)
+            sync_device(accelerator.device)
             dt = max(time.perf_counter() - t_log, 1e-9)
             norm = float(norm_tensor.item()) if norm_tensor is not None else 0.0
             losses = estimate_loss(
@@ -441,7 +448,7 @@ def train(
                         )
                         break
 
-            _sync_device(accelerator.device)
+            sync_device(accelerator.device)
             t_log = time.perf_counter()
             last_log_iter = iter_num
 
@@ -492,6 +499,18 @@ def save_checkpoint(
     return target_dir
 
 
+def stage_checkpoint_ready(checkpoint_dir: Path, stage: str, fingerprint: str) -> bool:
+    """Return True when valid weights, stage, and matching fingerprint exist."""
+    keys = read_safetensors_keys(checkpoint_dir / "model.safetensors")
+    saved = read_json(checkpoint_dir / "config.json")
+    return bool(
+        keys
+        and saved is not None
+        and saved.get("stage", "pretrain") == stage
+        and saved.get("fingerprint") == fingerprint
+    )
+
+
 def checkpoint_ready(
     config: TrainConfig,
     checkpoint_dir: Path | None = None,
@@ -500,11 +519,7 @@ def checkpoint_ready(
     target_dir = (
         Path(checkpoint_dir) if checkpoint_dir is not None else config.checkpoint_dir
     )
-    keys = read_safetensors_keys(target_dir / "model.safetensors")
-    saved = read_json(target_dir / "config.json")
-    return bool(
-        keys and saved is not None and saved.get("fingerprint") == config.fingerprint()
-    )
+    return stage_checkpoint_ready(target_dir, "pretrain", config.fingerprint())
 
 
 def ensure_checkpoint(
@@ -514,11 +529,7 @@ def ensure_checkpoint(
 ) -> Path:
     """Train and save a checkpoint unless a matching cached checkpoint already exists."""
     if not overwrite and checkpoint_ready(config):
-        msg = f"Using cached checkpoint: {config.checkpoint_dir}"
-        if accelerator is not None:
-            accelerator.print(msg)
-        else:
-            print(msg)
+        log_message(f"Using cached checkpoint: {config.checkpoint_dir}", accelerator)
         return config.checkpoint_dir
 
     history: list[dict[str, float | int]] = []
@@ -630,6 +641,43 @@ def list_checkpoints(data_path: Path) -> list[dict[str, Any]]:
     return entries
 
 
+def resolve_checkpoint(
+    ckpt_arg: Path | None,
+    data_path: Path,
+    *,
+    preferred_stages: tuple[str, ...] = (),
+) -> Path:
+    """Resolve an explicit checkpoint path/name or pick the top local checkpoint."""
+    if ckpt_arg is not None:
+        if ckpt_arg.is_dir():
+            return ckpt_arg
+        checkpoints_dir = (data_path / "checkpoints").resolve()
+        if (
+            not ckpt_arg.is_absolute()
+            and len(ckpt_arg.parts) == 1
+            and ckpt_arg.name not in {".", ".."}
+        ):
+            named = (checkpoints_dir / ckpt_arg).resolve()
+            if named.is_relative_to(checkpoints_dir) and named.is_dir():
+                return named
+        raise FileNotFoundError(f"Checkpoint not found: {ckpt_arg}")
+
+    runs = list_checkpoints(data_path)
+    for stage in preferred_stages:
+        matching = [r for r in runs if r["stage"] == stage]
+        if matching:
+            chosen = matching[0]["path"]
+            print(f"Using {stage} checkpoint: {chosen}")
+            return chosen
+    if runs:
+        chosen = runs[0]["path"]
+        print(f"Using checkpoint: {chosen}")
+        return chosen
+    raise FileNotFoundError(
+        f"No checkpoints found in {data_path / 'checkpoints'}; run `uv run python src/train.py` first."
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Train Chat Shakespeare with Accelerate"
@@ -687,14 +735,17 @@ def main() -> None:
     if args.no_compile:
         overrides["compile"] = False
 
-    config = TrainConfig.auto(device=args.device, **overrides)
-    accelerator = build_accelerator(config)
+    try:
+        config = TrainConfig.auto(device=args.device, **overrides)
+        accelerator = build_accelerator(config)
 
-    if accelerator.is_main_process:
-        prepare_tokens(config, overwrite=args.overwrite)
-    accelerator.wait_for_everyone()
+        if accelerator.is_main_process:
+            prepare_tokens(config, overwrite=args.overwrite)
+        accelerator.wait_for_everyone()
 
-    ensure_checkpoint(config, accelerator=accelerator, overwrite=args.overwrite)
+        ensure_checkpoint(config, accelerator=accelerator, overwrite=args.overwrite)
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

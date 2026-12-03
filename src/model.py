@@ -21,6 +21,8 @@ from hyperparameters import (
     VOCAB_ALIGN,
     is_int,
     pad_vocab_size,
+    validate_choice,
+    validate_int_bounds,
 )
 
 _CONV1D_WEIGHTS = (
@@ -43,14 +45,10 @@ class GPTConfig:
     arch: str = "modern"
 
     def __post_init__(self) -> None:
-        if self.arch not in VALID_ARCHS:
-            raise ValueError(
-                f"Unsupported arch {self.arch!r}; expected one of {sorted(VALID_ARCHS)}"
-            )
-        for name in ("block_size", "vocab_size", "n_layer", "n_head", "n_embd"):
-            val = getattr(self, name)
-            if not is_int(val) or val < 1:
-                raise ValueError(f"{name} must be an integer >= 1, got {val!r}")
+        validate_choice("arch", self.arch, VALID_ARCHS)
+        validate_int_bounds(
+            self, ((1, ("block_size", "vocab_size", "n_layer", "n_head", "n_embd")),)
+        )
         if not 0.0 <= self.dropout < 1.0:
             raise ValueError(f"dropout must be in [0, 1), got {self.dropout}")
         if self.n_embd % self.n_head != 0:
@@ -427,7 +425,12 @@ class GPT(nn.Module):
         kv_cache: KVCache | None = None,
         return_logits: bool = True,
         attn_out: list[torch.Tensor] | None = None,
+        full_logits: bool = False,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if idx.ndim != 2 or idx.size(1) == 0:
+            raise ValueError(
+                "idx must be a non-empty 2D tensor of shape (batch, seq_len)"
+            )
         _, t = idx.size()
         if pos_offset < 0 or pos_offset + t > self.config.block_size:
             raise ValueError(
@@ -465,7 +468,7 @@ class GPT(nn.Module):
                 logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1
             )
             return (logits if return_logits else None), loss
-        return self.lm_head(x[:, [-1], :]), None
+        return self.lm_head(x if full_logits else x[:, [-1], :]), None
 
     def crop_block_size(self, block_size: int) -> None:
         """Shrink block_size (e.g., when fine-tuning 1024-ctx GPT-2 with shorter context)."""
@@ -477,7 +480,7 @@ class GPT(nn.Module):
         if self.transformer.wpe is not None:
             self.transformer.wpe.num_embeddings = block_size
             self.transformer.wpe.weight = nn.Parameter(
-                self.transformer.wpe.weight[:block_size]
+                self.transformer.wpe.weight[:block_size].detach().clone()
             )
             if self.transformer.pos is not None:
                 self.transformer.register_buffer(
@@ -660,11 +663,10 @@ class GPT(nn.Module):
                 generator=generator,
             )
             if stop_token_id is not None:
-                if bsz == 1:
+                if finished is None:
                     if int(next_tok.item()) == stop_token_id:
                         return
                 else:
-                    assert finished is not None
                     next_tok = torch.where(finished, stop_token_id, next_tok)
                     finished = finished | (next_tok == stop_token_id)
                     if bool(finished.all()):

@@ -4,25 +4,23 @@ __generated_with = "0.26.0"
 app = marimo.App(width="full", sql_output="native")
 
 with app.setup:
-    import contextlib
     import html
-    import io
     import time
-    from contextlib import nullcontext
     from dataclasses import replace
     from pathlib import Path
 
     import marimo as mo
     import torch
 
-    from hyperparameters import GPT2_VOCAB_SIZE, TrainConfig, read_json
-    from sample import SampleConfig, sample
-    from tokenizer import (
-        compute_bpb,
-        load_tokenizer,
-        prepare_tokens,
-        tokenize_pieces,
+    from hyperparameters import (
+        TrainConfig,
+        as_float,
+        autocast_context,
+        eval_mode,
+        read_json,
     )
+    from sample import SampleConfig, sample
+    from tokenizer import load_tokenizer, prepare_tokens, resolve_meta_path
     from train import ensure_checkpoint, list_checkpoints, load_checkpoint
     from visualize import (
         attention_heatmap_chart,
@@ -32,6 +30,13 @@ with app.setup:
         rl_metrics_chart,
         token_chips_html,
     )
+
+    def sampling_limits(
+        topk_slider: mo.ui.slider, topp_slider: mo.ui.slider
+    ) -> tuple[int | None, float | None]:
+        top_k = None if int(topk_slider.value) == 0 else int(topk_slider.value)
+        top_p = None if float(topp_slider.value) >= 1.0 else float(topp_slider.value)
+        return top_k, top_p
 
 
 @app.cell
@@ -60,17 +65,16 @@ def _(config, token_dir):
 @app.cell
 def _(checkpoint_dir, config):
     runs = list_checkpoints(config.data_path)
+    runs_by_path = {str(run["path"]): run for run in runs}
 
     def _run_label(run: dict[str, object]) -> str:
         stage = str(run.get("stage", "pretrain"))
-        if stage == "rl" and run.get("reward") is not None:
-            return f"[{stage}] {run['name']} (reward={float(str(run['reward'])):.3f})"
-        if stage == "sft" and run.get("val_loss") is not None:
-            return (
-                f"[{stage}] {run['name']} (val_loss={float(str(run['val_loss'])):.4f})"
-            )
-        if run.get("val_bpb") is not None:
-            return f"[{stage}] {run['name']} (val_bpb={float(str(run['val_bpb'])):.3f})"
+        if stage == "rl" and (val := as_float(run.get("reward"))) is not None:
+            return f"[{stage}] {run['name']} (reward={val:.3f})"
+        if stage == "sft" and (val := as_float(run.get("val_loss"))) is not None:
+            return f"[{stage}] {run['name']} (val_loss={val:.4f})"
+        if (val := as_float(run.get("val_bpb"))) is not None:
+            return f"[{stage}] {run['name']} (val_bpb={val:.3f})"
         return f"[{stage}] {run['name']}"
 
     run_options = {_run_label(run): str(run["path"]) for run in runs}
@@ -100,11 +104,11 @@ def _(checkpoint_dir, config):
             leaderboard,
         ]
     )
-    return (ckpt_picker,)
+    return ckpt_picker, runs_by_path
 
 
 @app.cell
-def _(ckpt_picker, config):
+def _(ckpt_picker, config, runs_by_path):
     selected_ckpt = Path(str(ckpt_picker.value))
     loaded_cfg, model = load_checkpoint(selected_ckpt, device=config.device)
     active_cfg = replace(
@@ -113,64 +117,53 @@ def _(ckpt_picker, config):
         mixed_precision=config.mixed_precision,
     )
 
+    run = runs_by_path.get(str(selected_ckpt), {})
     saved_meta = read_json(selected_ckpt / "config.json") or {}
-    stage = str(saved_meta.get("stage", "pretrain"))
-    raw_losses = saved_meta.get("losses")
-    loss_map = raw_losses if isinstance(raw_losses, dict) else {}
-    raw_metrics = saved_meta.get("metrics")
-    metric_map = raw_metrics if isinstance(raw_metrics, dict) else {}
+    stage = str(run.get("stage") or saved_meta.get("stage", "pretrain"))
 
     def _fmt_num(val: object, fmt: str) -> str:
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            return format(float(val), fmt)
-        return "—"
+        num = as_float(val)
+        return format(num, fmt) if num is not None else "—"
 
-    tok_label = (
-        f"bpe-{active_cfg.bpe_vocab_size}"
-        if active_cfg.tokenizer == "bpe"
-        else active_cfg.tokenizer
+    tok_label = str(
+        run.get("tokenizer")
+        or (
+            f"bpe-{active_cfg.bpe_vocab_size}"
+            if active_cfg.tokenizer == "bpe"
+            else active_cfg.tokenizer
+        )
     )
 
     if stage == "rl":
-        _two_line = metric_map.get("two_line_rate")
-        _rhyme = metric_map.get("rhyme_rate")
         _stat_mid_a = mo.stat(
-            value=_fmt_num(metric_map.get("reward"), ".3f"),
+            value=_fmt_num(run.get("reward"), ".3f"),
             label="Mean Reward",
             bordered=True,
         )
         _stat_mid_b = mo.stat(
-            value=f"{_fmt_num(_two_line, '.0%')} / {_fmt_num(_rhyme, '.0%')}",
+            value=f"{_fmt_num(run.get('two_line_rate'), '.0%')} / {_fmt_num(run.get('rhyme_rate'), '.0%')}",
             label="2-Line / Rhyme",
             bordered=True,
         )
     elif stage == "sft":
         _stat_mid_a = mo.stat(
-            value=_fmt_num(loss_map.get("val"), ".4f"),
+            value=_fmt_num(run.get("val_loss"), ".4f"),
             label="Val Loss (Masked)",
             bordered=True,
         )
         _stat_mid_b = mo.stat(
-            value=_fmt_num(metric_map.get("clean_stop_rate"), ".0%"),
+            value=_fmt_num(run.get("clean_stop_rate"), ".0%"),
             label="Clean Stop %",
             bordered=True,
         )
     else:
-        val_loss = loss_map.get("val")
-        val_bpb = loss_map.get("val_bpb")
-        if (
-            val_bpb is None
-            and isinstance(val_loss, (int, float))
-            and not isinstance(val_loss, bool)
-        ):
-            val_bpb = compute_bpb(float(val_loss), active_cfg.meta_path)
         _stat_mid_a = mo.stat(
-            value=_fmt_num(val_loss, ".4f"),
+            value=_fmt_num(run.get("val_loss"), ".4f"),
             label="Val Loss",
             bordered=True,
         )
         _stat_mid_b = mo.stat(
-            value=_fmt_num(val_bpb, ".3f"),
+            value=_fmt_num(run.get("val_bpb"), ".3f"),
             label="Val BPB",
             bordered=True,
         )
@@ -195,14 +188,21 @@ def _(ckpt_picker, config):
 
     history = saved_meta.get("history")
     if isinstance(history, list) and history:
-        if stage == "rl":
-            curve_view: object = mo.ui.altair_chart(rl_metrics_chart(history))
-        elif stage == "sft":
-            curve_view = mo.ui.altair_chart(
-                loss_curve_chart(history, title="SFT Masked Train & Validation Loss")
+        try:
+            if stage == "rl":
+                curve_view: object = mo.ui.altair_chart(rl_metrics_chart(history))
+            elif stage == "sft":
+                curve_view = mo.ui.altair_chart(
+                    loss_curve_chart(
+                        history, title="SFT Masked Train & Validation Loss"
+                    )
+                )
+            else:
+                curve_view = mo.ui.altair_chart(loss_curve_chart(history))
+        except (KeyError, TypeError, ValueError) as exc:
+            curve_view = mo.callout(
+                mo.md(f"Could not render training history: {exc}"), kind="warn"
             )
-        else:
-            curve_view = mo.ui.altair_chart(loss_curve_chart(history))
     else:
         curve_view = mo.callout(
             mo.md(
@@ -367,8 +367,7 @@ def _(
 ):
     _ = regen_button.value
     prompt_text = prompt_box.value or "\n"
-    top_k_val = None if int(topk_slider.value) == 0 else int(topk_slider.value)
-    top_p_val = None if float(topp_slider.value) >= 1.0 else float(topp_slider.value)
+    top_k_val, top_p_val = sampling_limits(topk_slider, topp_slider)
     seed_val = (
         int(seed_num.value) if lock_seed.value and seed_num.value is not None else None
     )
@@ -389,11 +388,10 @@ def _(
     _elapsed = 0.0
     _t0 = time.perf_counter()
     try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            _results = sample(active_cfg, sample_cfg, model=model)
+        _results = sample(active_cfg, sample_cfg, model=model, quiet=True)
         _gen_output = _results[0] if _results else ""
         _elapsed = max(time.perf_counter() - _t0, 1e-9)
-    except ValueError as exc:
+    except (FileNotFoundError, OSError, ValueError) as exc:
         _gen_error = str(exc)
 
     gen_result = {
@@ -408,6 +406,7 @@ def _(
 @app.cell
 def _(
     active_cfg,
+    config,
     model,
     prompt_box,
     temp_slider,
@@ -415,13 +414,10 @@ def _(
     topp_slider,
 ):
     _raw_prompt = prompt_box.value or "\n"
-    _xray_meta = (
-        None
-        if active_cfg.tokenizer == "gpt2" or model.config.vocab_size >= GPT2_VOCAB_SIZE
-        else active_cfg.meta_path
+    _xray_meta = resolve_meta_path(
+        active_cfg, data_path=config.data_path, vocab_size=model.config.vocab_size
     )
-    _top_k_xray = None if int(topk_slider.value) == 0 else int(topk_slider.value)
-    _top_p_xray = None if float(topp_slider.value) >= 1.0 else float(topp_slider.value)
+    _top_k_xray, _top_p_xray = sampling_limits(topk_slider, topp_slider)
 
     _xray_error: str | None = None
     _pieces: list[tuple[int, str]] = []
@@ -434,36 +430,26 @@ def _(
         _ids = _encode_fn(_raw_prompt)
         if not _ids:
             raise ValueError("Prompt encoded to zero tokens")
-        _pieces = tokenize_pieces(_raw_prompt, _xray_meta)
+        _pieces = [(tid, _decode_fn([tid])) for tid in _ids]
         _device = torch.device(active_cfg.device)
         _idx = torch.tensor(_ids, dtype=torch.long, device=_device).unsqueeze(0)
-        _amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}.get(
-            active_cfg.mixed_precision
-        )
-        _amp_ctx = (
-            torch.autocast(device_type=_device.type, dtype=_amp_dtype)
-            if _amp_dtype is not None and _device.type in {"cuda", "mps"}
-            else nullcontext()
-        )
-        _was_training = model.training
-        model.eval()
-        try:
-            with torch.no_grad(), _amp_ctx:
-                _inspected = model.inspect(
-                    _idx,
-                    temperature=float(temp_slider.value),
-                    top_k=_top_k_xray,
-                    top_p=_top_p_xray,
-                    valid_vocab_size=_tok_vocab_size,
-                    top_n=10,
-                    capture_attention=True,
-                )
-            _top_tokens = _inspected["top_tokens"]
-            _attentions = _inspected["attentions"]
-        finally:
-            if _was_training:
-                model.train()
-    except ValueError as exc:
+        with (
+            eval_mode(model),
+            torch.no_grad(),
+            autocast_context(_device, active_cfg.mixed_precision),
+        ):
+            _inspected = model.inspect(
+                _idx,
+                temperature=float(temp_slider.value),
+                top_k=_top_k_xray,
+                top_p=_top_p_xray,
+                valid_vocab_size=_tok_vocab_size,
+                top_n=10,
+                capture_attention=True,
+            )
+        _top_tokens = _inspected["top_tokens"]
+        _attentions = _inspected["attentions"]
+    except (FileNotFoundError, OSError, ValueError) as exc:
         _xray_error = str(exc)
 
     xray_result = {
@@ -517,24 +503,28 @@ def _(
         _decode_fn = xray_result["decode"]
         _pieces = xray_result["pieces"]
         _attentions = xray_result["attentions"]
-        _layer_idx = min(int(layer_picker.value), max(0, len(_attentions) - 1))
-        _attn_tensor = _attentions[_layer_idx]
-        _head_idx = min(int(head_picker.value), max(0, _attn_tensor.size(0) - 1))
-        _xray_tab = mo.vstack(
-            [
-                mo.md("#### 1. Tokenizer Chips"),
-                mo.Html(token_chips_html(_pieces)),
-                mo.md("#### 2. Next-Token Probabilities (Post-Filter)"),
-                mo.ui.altair_chart(
-                    next_token_chart(xray_result["top_tokens"], _decode_fn)
-                ),
-                mo.md("#### 3. Causal Self-Attention Heatmap"),
-                mo.hstack([layer_picker, head_picker]),
-                mo.ui.altair_chart(
-                    attention_heatmap_chart(_attn_tensor, _pieces, head_idx=_head_idx)
-                ),
-            ]
-        )
+        _xray_parts: list[object] = [
+            mo.md("#### 1. Tokenizer Chips"),
+            mo.Html(token_chips_html(_pieces)),
+            mo.md("#### 2. Next-Token Probabilities (Post-Filter)"),
+            mo.ui.altair_chart(next_token_chart(xray_result["top_tokens"], _decode_fn)),
+        ]
+        if _attentions:
+            _layer_idx = min(int(layer_picker.value), len(_attentions) - 1)
+            _attn_tensor = _attentions[_layer_idx]
+            _head_idx = min(int(head_picker.value), max(0, _attn_tensor.size(0) - 1))
+            _xray_parts.extend(
+                [
+                    mo.md("#### 3. Causal Self-Attention Heatmap"),
+                    mo.hstack([layer_picker, head_picker]),
+                    mo.ui.altair_chart(
+                        attention_heatmap_chart(
+                            _attn_tensor, _pieces, head_idx=_head_idx
+                        )
+                    ),
+                ]
+            )
+        _xray_tab = mo.vstack(_xray_parts)
 
     mo.ui.tabs(
         {"Generate": _generate_tab, "X-Ray": _xray_tab},

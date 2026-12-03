@@ -7,7 +7,7 @@ import os
 import re
 import tempfile
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -17,6 +17,8 @@ from safetensors import SafetensorError, safe_open
 
 _DEFAULT_ROOT = Path(__file__).resolve().parent.parent
 _SAFE_CORPUS_ID_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+SPEAKER_LEAK_RE = re.compile(r"\n[A-Z][A-Za-z0-9 .\-]{0,30}:\n")
+_AMP_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16}
 VALID_DEVICES = ("cpu", "mps", "cuda")
 VALID_PRECISIONS = ("no", "fp16", "bf16")
 VALID_ARCHS = ("modern", "gpt2")
@@ -71,6 +73,56 @@ def as_float(value: object) -> float | None:
         val = float(value)
         return val if math.isfinite(val) else None
     return None
+
+
+def autocast_context(
+    device: torch.device, mixed_precision: str
+) -> AbstractContextManager[Any]:
+    amp_dtype = _AMP_DTYPES.get(mixed_precision)
+    if amp_dtype is not None and device.type in {"cuda", "mps"}:
+        return torch.autocast(device_type=device.type, dtype=amp_dtype)
+    return nullcontext()
+
+
+@contextmanager
+def eval_mode(model: torch.nn.Module) -> Generator[None]:
+    """Temporarily switch model to eval mode and restore training state on exit."""
+    was_training = model.training
+    model.eval()
+    try:
+        yield
+    finally:
+        if was_training:
+            model.train()
+
+
+def validate_choice(name: str, val: str, allowed: tuple[str, ...]) -> None:
+    if val not in allowed:
+        raise ValueError(
+            f"Unsupported {name} {val!r}; expected one of {sorted(allowed)}"
+        )
+
+
+def validate_runtime(device: str, mixed_precision: str) -> None:
+    validate_choice("device", device, VALID_DEVICES)
+    validate_choice("mixed_precision", mixed_precision, VALID_PRECISIONS)
+    if device == "mps" and mixed_precision == "fp16":
+        raise ValueError("MPS does not support fp16 autocast; use 'bf16' or 'no'")
+
+
+def validate_int_bounds(
+    obj: object, bounds: tuple[tuple[int, tuple[str, ...]], ...]
+) -> None:
+    for min_val, names in bounds:
+        for name in names:
+            val = getattr(obj, name)
+            if not is_int(val) or val < min_val:
+                raise ValueError(f"{name} must be an integer >= {min_val}, got {val!r}")
+
+
+def validate_seed(seed: int | None) -> None:
+    if seed is not None and not is_int(seed):
+        raise ValueError(f"seed must be an integer or None, got {seed!r}")
 
 
 def pad_vocab_size(vocab_size: int, multiple: int = VOCAB_ALIGN) -> int:
@@ -176,11 +228,8 @@ def _infer_arch(init_from: str, ckpt_cfg: dict[str, Any] | None) -> str:
         return arch
     if ckpt_cfg is not None:
         cfg_arch = ckpt_cfg.get("arch")
-        return (
-            cfg_arch
-            if isinstance(cfg_arch, str) and cfg_arch in VALID_ARCHS
-            else "gpt2"
-        )
+        if isinstance(cfg_arch, str) and cfg_arch in VALID_ARCHS:
+            return cfg_arch
     return DEFAULT_ARCH
 
 
@@ -204,7 +253,7 @@ def _canonical_init_from(init_from: str) -> str:
     return str(path.resolve()) if path.exists() else init_from
 
 
-def _slug_part(value: str) -> str:
+def slug_part(value: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "-", value).strip("-") or "ckpt"
 
 
@@ -330,57 +379,45 @@ class TrainConfig:
                 raise FileNotFoundError(f"Text file not found: {self.text_file}")
             if self.corpus_id is None:
                 self.corpus_id = (
-                    f"{_slug_part(self.text_file.stem)}-"
+                    f"{slug_part(self.text_file.stem)}-"
                     f"{file_sha256(self.text_file)[:12]}"
                 )
         if self.corpus_id is not None:
             _validate_corpus_id(self.corpus_id)
+        validate_runtime(self.device, self.mixed_precision)
         for name, allowed in (
-            ("device", VALID_DEVICES),
-            ("mixed_precision", VALID_PRECISIONS),
             ("arch", VALID_ARCHS),
             ("compile_mode", VALID_COMPILE_MODES),
             ("tokenizer", VALID_TOKENIZERS),
         ):
-            val = getattr(self, name)
-            if val not in allowed:
-                raise ValueError(
-                    f"Unsupported {name} {val!r}; expected one of {sorted(allowed)}"
-                )
-        if self.device == "mps" and self.mixed_precision == "fp16":
-            raise ValueError("MPS does not support fp16 autocast; use 'bf16' or 'no'")
+            validate_choice(name, getattr(self, name), allowed)
         if self.init_from in PRETRAINED_CONFIGS:
             self.arch = "gpt2"
             self.tokenizer = "gpt2"
 
-        int_bounds = (
+        validate_int_bounds(
+            self,
             (
-                1,
                 (
-                    "batch_size",
-                    "block_size",
-                    "vocab_size",
-                    "bpe_vocab_size",
-                    "n_layer",
-                    "n_head",
-                    "n_embd",
-                    "max_iters",
-                    "gradient_accumulation_steps",
-                    "eval_iters",
-                    "log_iters",
+                    1,
+                    (
+                        "batch_size",
+                        "block_size",
+                        "vocab_size",
+                        "bpe_vocab_size",
+                        "n_layer",
+                        "n_head",
+                        "n_embd",
+                        "max_iters",
+                        "gradient_accumulation_steps",
+                        "eval_iters",
+                        "log_iters",
+                    ),
                 ),
+                (0, ("warmup_iters", "lr_decay_iters", "early_stopping_patience")),
             ),
-            (0, ("warmup_iters", "lr_decay_iters", "early_stopping_patience")),
         )
-        for min_val, names in int_bounds:
-            for name in names:
-                val = getattr(self, name)
-                if not is_int(val) or val < min_val:
-                    raise ValueError(
-                        f"{name} must be an integer >= {min_val}, got {val!r}"
-                    )
-        if self.seed is not None and not is_int(self.seed):
-            raise ValueError(f"seed must be an integer or None, got {self.seed!r}")
+        validate_seed(self.seed)
 
         if self.n_embd % self.n_head != 0:
             raise ValueError(
@@ -486,8 +523,6 @@ class TrainConfig:
             elif self.tokenizer == "gpt2":
                 payload["vocab_size"] = pad_vocab_size(
                     max(int(self.vocab_size), GPT2_VOCAB_SIZE)
-                    if int(self.vocab_size) >= GPT2_VOCAB_SIZE
-                    else DEFAULT_GPT2_VOCAB_SIZE
                 )
         return hash_payload(payload)
 
@@ -497,18 +532,17 @@ class TrainConfig:
         tok_label = (
             f"bpe{self.bpe_vocab_size}" if self.tokenizer == "bpe" else self.tokenizer
         )
-        corpus_prefix = f"{_slug_part(self.corpus_id)}-" if self.corpus_id else ""
+        corpus_prefix = f"{slug_part(self.corpus_id)}-" if self.corpus_id else ""
         if self.init_from == "scratch":
-            prefix = f"{corpus_prefix}scratch-{self.arch}-{tok_label}-{self.n_layer}l{self.n_embd}d-b{block_size}"
+            prefix = f"{corpus_prefix}scratch-{self.arch}-{tok_label}-{self.n_layer}l{self.n_embd}d"
         elif self.init_from in PRETRAINED_CONFIGS:
-            prefix = f"{corpus_prefix}{self.init_from}-{tok_label}-b{block_size}"
+            prefix = f"{corpus_prefix}{self.init_from}-{tok_label}"
         else:
-            init_name = _slug_part(Path(self.init_from).name)
-            if corpus_prefix and init_name.startswith(corpus_prefix):
-                prefix = f"{init_name}-{tok_label}-b{block_size}"
-            else:
-                prefix = f"{corpus_prefix}{init_name}-{tok_label}-b{block_size}"
-        return f"{prefix}-{self.fingerprint()[:12]}"
+            init_name = slug_part(Path(self.init_from).name)
+            if not init_name.startswith(corpus_prefix):
+                init_name = f"{corpus_prefix}{init_name}"
+            prefix = f"{init_name}-{tok_label}"
+        return f"{prefix}-b{block_size}-{self.fingerprint()[:12]}"
 
     @property
     def checkpoint_dir(self) -> Path:
@@ -562,18 +596,15 @@ class TrainConfig:
     @classmethod
     def auto(cls, device: str | None = None, **overrides: Any) -> TrainConfig:
         """Return empirically tuned defaults for CPU, Apple MPS, or CUDA GPU."""
-        target = _detect_device() if device is None else device
-        preset = _device_preset(target)
+        preset = _device_preset(_detect_device() if device is None else device)
 
         if "max_iters" in overrides and "lr_decay_iters" not in overrides:
             preset["lr_decay_iters"] = overrides["max_iters"]
         if (
-            "learning_rate" in overrides
-            and "min_lr" not in overrides
-            and isinstance(overrides["learning_rate"], (int, float))
-            and not isinstance(overrides["learning_rate"], bool)
+            "min_lr" not in overrides
+            and (lr := as_float(overrides.get("learning_rate"))) is not None
         ):
-            preset["min_lr"] = float(overrides["learning_rate"]) * 0.1
+            preset["min_lr"] = lr * 0.1
 
         init_from = str(overrides["init_from"]) if "init_from" in overrides else None
         ckpt_cfg = (
@@ -585,10 +616,10 @@ class TrainConfig:
         )
         if init_from is not None:
             if (
-                "text_file" not in overrides
-                and "corpus_id" not in overrides
-                and ckpt_cfg is not None
+                ckpt_cfg is not None
                 and ckpt_cfg.get("corpus_id") is not None
+                and "text_file" not in overrides
+                and "corpus_id" not in overrides
             ):
                 preset["corpus_id"] = ckpt_cfg["corpus_id"]
             if "arch" not in overrides:
@@ -597,38 +628,36 @@ class TrainConfig:
                 preset["tokenizer"] = (
                     "gpt2"
                     if init_from in PRETRAINED_CONFIGS
-                    else (
-                        _infer_tokenizer_from_config(ckpt_cfg)
-                        if ckpt_cfg is not None
-                        else DEFAULT_TOKENIZER
-                    )
+                    else _infer_tokenizer_from_config(ckpt_cfg)
+                    if ckpt_cfg is not None
+                    else DEFAULT_TOKENIZER
                 )
 
-        target_tokenizer = str(
+        target_tok = str(
             overrides.get("tokenizer", preset.get("tokenizer", DEFAULT_TOKENIZER))
         )
-        if target_tokenizer == "bpe":
-            if (
-                ckpt_cfg is not None
-                and ckpt_cfg.get("tokenizer") == "bpe"
-                and "bpe_vocab_size" not in overrides
-                and "vocab_size" not in overrides
-            ):
-                inferred = ckpt_cfg.get("bpe_vocab_size")
-                if not is_int(inferred):
-                    inferred = ckpt_cfg.get("vocab_size")
-                if is_int(inferred) and inferred >= BPE_MIN_VOCAB_SIZE:
-                    preset["bpe_vocab_size"] = inferred
-                    preset["vocab_size"] = inferred
-            elif "vocab_size" in overrides and "bpe_vocab_size" not in overrides:
+        if target_tok == "bpe":
+            has_vocab, has_bpe = (
+                "vocab_size" in overrides,
+                "bpe_vocab_size" in overrides,
+            )
+            if has_vocab and not has_bpe:
                 preset["bpe_vocab_size"] = overrides["vocab_size"]
-            elif "bpe_vocab_size" in overrides and "vocab_size" not in overrides:
+            elif has_bpe and not has_vocab:
                 preset["vocab_size"] = overrides["bpe_vocab_size"]
-            elif "vocab_size" not in overrides:
-                preset["vocab_size"] = preset.get(
-                    "bpe_vocab_size", DEFAULT_BPE_VOCAB_SIZE
+            elif not has_vocab and not has_bpe:
+                inferred = None
+                if ckpt_cfg is not None and ckpt_cfg.get("tokenizer") == "bpe":
+                    raw = ckpt_cfg.get("bpe_vocab_size")
+                    inferred = raw if is_int(raw) else ckpt_cfg.get("vocab_size")
+                bpe_v = (
+                    inferred
+                    if is_int(inferred) and inferred >= BPE_MIN_VOCAB_SIZE
+                    else preset.get("bpe_vocab_size", DEFAULT_BPE_VOCAB_SIZE)
                 )
-        elif target_tokenizer == "gpt2" and "vocab_size" not in overrides:
+                preset["bpe_vocab_size"] = bpe_v
+                preset["vocab_size"] = bpe_v
+        elif target_tok == "gpt2" and "vocab_size" not in overrides:
             preset["vocab_size"] = DEFAULT_GPT2_VOCAB_SIZE
 
         preset.update(overrides)

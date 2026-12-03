@@ -16,6 +16,7 @@ from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
 from hyperparameters import (
     DEFAULT_BPE_VOCAB_SIZE,
+    GPT2_VOCAB_SIZE,
     TrainConfig,
     atomic_path,
     is_int,
@@ -111,6 +112,20 @@ def download(config: TrainConfig) -> dict[str, dict[str, list[str]]]:
     return splits
 
 
+def _split_stats(
+    train_items: list[str],
+    val_items: list[str],
+    train_ids: list[int],
+    val_ids: list[int],
+) -> dict[str, int]:
+    return {
+        "train_bytes": _utf8_bytes(train_items),
+        "val_bytes": _utf8_bytes(val_items),
+        "train_tokens": len(train_ids),
+        "val_tokens": len(val_ids),
+    }
+
+
 def tokenize_char(
     ds: dict[str, Any],
 ) -> tuple[dict[str, list[int]], dict[str, Any]]:
@@ -129,10 +144,7 @@ def tokenize_char(
             "tokenizer": "char",
             "vocab_size": len(chars),
             "chars": "".join(chars),
-            "train_bytes": _utf8_bytes(train_items),
-            "val_bytes": _utf8_bytes(val_items),
-            "train_tokens": len(train_ids),
-            "val_tokens": len(val_ids),
+            **_split_stats(train_items, val_items, train_ids, val_ids),
         },
     )
 
@@ -178,10 +190,7 @@ def tokenize_bpe(
             "vocab_size": actual_vocab_size,
             "bpe_vocab_size": vocab_size,
             "eot_token_id": eot_id,
-            "train_bytes": _utf8_bytes(train_items),
-            "val_bytes": _utf8_bytes(val_items),
-            "train_tokens": len(train_ids),
-            "val_tokens": len(val_ids),
+            **_split_stats(train_items, val_items, train_ids, val_ids),
         },
         tok,
     )
@@ -210,10 +219,7 @@ def tokenize_gpt2(
             "tokenizer": "gpt2",
             "vocab_size": enc.n_vocab,
             "eot_token_id": enc.eot_token,
-            "train_bytes": _utf8_bytes(train_items),
-            "val_bytes": _utf8_bytes(val_items),
-            "train_tokens": len(train_ids),
-            "val_tokens": len(val_ids),
+            **_split_stats(train_items, val_items, train_ids, val_ids),
         },
     )
 
@@ -366,6 +372,25 @@ def compute_bpb(val_loss: float, meta_path: Path | None) -> float | None:
     if is_int(val_bytes) and is_int(val_tokens) and val_bytes > 0 and val_tokens > 0:
         return (val_loss / math.log(2.0)) * (val_tokens / val_bytes)
     return None
+
+
+def resolve_meta_path(
+    cfg: TrainConfig,
+    data_path: Path | None = None,
+    vocab_size: int | None = None,
+) -> Path | None:
+    """Return tokenizer meta.json path for cfg, or None for GPT-2 BPE."""
+    if cfg.tokenizer == "gpt2" or (
+        vocab_size is not None and vocab_size >= GPT2_VOCAB_SIZE
+    ):
+        return None
+    if cfg.meta_path.is_file():
+        return cfg.meta_path
+    if data_path is not None:
+        fallback = data_path / cfg.meta_path.relative_to(cfg.data_path)
+        if fallback.is_file():
+            return fallback
+    return cfg.meta_path
 
 
 def tokenize_pieces(text: str, meta_path: Path | None = None) -> list[tuple[int, str]]:

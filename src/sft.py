@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import itertools
 import json
 import re
 import time
 from collections.abc import Callable
-from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -18,31 +16,39 @@ from accelerate.utils import set_seed
 
 from hyperparameters import (
     _DEFAULT_ROOT,
+    SPEAKER_LEAK_RE,
     VALID_DEVICES,
-    VALID_PRECISIONS,
     TrainConfig,
+    autocast_context,
+    eval_mode,
     file_sha256,
-    is_int,
+    hash_payload,
     read_json,
-    read_safetensors_keys,
+    slug_part,
+    validate_int_bounds,
+    validate_runtime,
+    validate_seed,
 )
 from model import GPT
-from tokenizer import _split_texts, download, get_eot_token_id, load_tokenizer
+from tokenizer import (
+    _split_texts,
+    download,
+    get_eot_token_id,
+    load_tokenizer,
+    resolve_meta_path,
+)
 from train import (
     build_accelerator,
     get_lr,
-    list_checkpoints,
     load_checkpoint,
+    log_message,
+    resolve_checkpoint,
     save_checkpoint,
+    stage_checkpoint_ready,
+    sync_device,
 )
 
-_AMP_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16}
 _SPEAKER_BLOCK_RE = re.compile(r"^([A-Z][A-Za-z0-9 .\-]{0,30}):\n(.+)$", re.DOTALL)
-_SPEAKER_LEAK_RE = re.compile(r"\n[A-Z][A-Za-z0-9 .\-]{0,30}:\n")
-
-
-def _slug_part(value: str) -> str:
-    return re.sub(r"[^a-zA-Z0-9._-]+", "-", value).strip("-") or "ckpt"
 
 
 @dataclass
@@ -84,39 +90,24 @@ class SFTConfig:
         if self.lr_decay_iters is None:
             self.lr_decay_iters = self.max_iters
 
-        if self.device not in VALID_DEVICES:
-            raise ValueError(
-                f"Unsupported device {self.device!r}; expected one of {sorted(VALID_DEVICES)}"
-            )
-        if self.mixed_precision not in VALID_PRECISIONS:
-            raise ValueError(
-                f"Unsupported mixed_precision {self.mixed_precision!r}; expected one of {sorted(VALID_PRECISIONS)}"
-            )
-        if self.device == "mps" and self.mixed_precision == "fp16":
-            raise ValueError("MPS does not support fp16 autocast; use 'bf16' or 'no'")
-
-        for min_val, names in (
+        validate_runtime(self.device, self.mixed_precision)
+        validate_int_bounds(
+            self,
             (
-                1,
                 (
-                    "max_iters",
-                    "batch_size",
-                    "gradient_accumulation_steps",
-                    "eval_iters",
-                    "log_iters",
+                    1,
+                    (
+                        "max_iters",
+                        "batch_size",
+                        "gradient_accumulation_steps",
+                        "eval_iters",
+                        "log_iters",
+                    ),
                 ),
+                (0, ("warmup_iters", "lr_decay_iters", "eval_samples")),
             ),
-            (0, ("warmup_iters", "lr_decay_iters", "eval_samples")),
-        ):
-            for name in names:
-                val = getattr(self, name)
-                if not is_int(val) or val < min_val:
-                    raise ValueError(
-                        f"{name} must be an integer >= {min_val}, got {val!r}"
-                    )
-
-        if self.seed is not None and not is_int(self.seed):
-            raise ValueError(f"seed must be an integer or None, got {self.seed!r}")
+        )
+        validate_seed(self.seed)
         if not 0.0 <= self.dropout < 1.0:
             raise ValueError(f"dropout must be in [0, 1), got {self.dropout}")
         if self.weight_decay < 0 or self.grad_clip < 0:
@@ -129,35 +120,33 @@ class SFTConfig:
 
     def fingerprint(self) -> str:
         parent_cfg = read_json(Path(self.init_from) / "config.json") or {}
-        payload: dict[str, Any] = {
-            "stage": "sft",
-            "parent": parent_cfg.get("fingerprint") or Path(self.init_from).name,
-            "data": (
-                file_sha256(self.data_file)
-                if self.data_file is not None
-                else "tiny-shakespeare-dialogue"
-            ),
-            "max_iters": int(self.max_iters),
-            "batch_size": int(self.batch_size),
-            "gradient_accumulation_steps": int(self.gradient_accumulation_steps),
-            "learning_rate": float(self.learning_rate),
-            "min_lr": float(self.min_lr),
-            "warmup_iters": int(self.warmup_iters),
-            "lr_decay_iters": int(self.lr_decay_iters or 0),
-            "weight_decay": float(self.weight_decay),
-            "grad_clip": float(self.grad_clip),
-            "dropout": float(self.dropout),
-            "mixed_precision": self.mixed_precision,
-            "seed": None if self.seed is None else int(self.seed),
-        }
-        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
+        return hash_payload(
+            {
+                "stage": "sft",
+                "parent": parent_cfg.get("fingerprint") or Path(self.init_from).name,
+                "data": (
+                    file_sha256(self.data_file)
+                    if self.data_file is not None
+                    else "tiny-shakespeare-dialogue"
+                ),
+                "max_iters": int(self.max_iters),
+                "batch_size": int(self.batch_size),
+                "gradient_accumulation_steps": int(self.gradient_accumulation_steps),
+                "learning_rate": float(self.learning_rate),
+                "min_lr": float(self.min_lr),
+                "warmup_iters": int(self.warmup_iters),
+                "lr_decay_iters": int(self.lr_decay_iters or 0),
+                "weight_decay": float(self.weight_decay),
+                "grad_clip": float(self.grad_clip),
+                "dropout": float(self.dropout),
+                "mixed_precision": self.mixed_precision,
+                "seed": None if self.seed is None else int(self.seed),
+            }
         )
-        return hashlib.sha256(encoded).hexdigest()
 
     @property
     def checkpoint_dir(self) -> Path:
-        parent_slug = _slug_part(Path(self.init_from).name)[:32]
+        parent_slug = slug_part(Path(self.init_from).name)[:32]
         return (
             self.data_path
             / "checkpoints"
@@ -203,27 +192,26 @@ def load_jsonl_pairs(
 ) -> dict[str, list[tuple[str, str]]]:
     """Load prompt/response pairs from a UTF-8 JSONL file and split train/val."""
     pairs: list[tuple[str, str]] = []
-    for line_no, raw in enumerate(
-        Path(path).read_text(encoding="utf-8").splitlines(), start=1
-    ):
-        stripped = raw.strip()
-        if not stripped:
-            continue
-        obj = json.loads(stripped)
-        if not isinstance(obj, dict):
-            raise TypeError(f"Expected JSON object on line {line_no} of {path}")
-        prompt = obj.get("prompt", obj.get("user"))
-        response = obj.get("response", obj.get("assistant"))
-        if (
-            not isinstance(prompt, str)
-            or not isinstance(response, str)
-            or not prompt
-            or not response
-        ):
-            raise ValueError(
-                f"Expected non-empty 'prompt'/'response' strings on line {line_no} of {path}"
-            )
-        pairs.append((prompt, response))
+    with Path(path).open(encoding="utf-8") as f:
+        for line_no, raw in enumerate(f, start=1):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            obj = json.loads(stripped)
+            if not isinstance(obj, dict):
+                raise TypeError(f"Expected JSON object on line {line_no} of {path}")
+            prompt = obj.get("prompt", obj.get("user"))
+            response = obj.get("response", obj.get("assistant"))
+            if (
+                not isinstance(prompt, str)
+                or not isinstance(response, str)
+                or not prompt
+                or not response
+            ):
+                raise ValueError(
+                    f"Expected non-empty 'prompt'/'response' strings on line {line_no} of {path}"
+                )
+            pairs.append((prompt, response))
 
     if len(pairs) < 2:
         raise ValueError(f"Expected at least 2 JSONL pairs in {path}, got {len(pairs)}")
@@ -247,18 +235,12 @@ def encode_sft_pairs(
 
         resp_with_eot = (r_ids + [eot_id])[:block_size]
         max_prompt = block_size + 1 - len(resp_with_eot)
-        if max_prompt < 1:
-            resp_with_eot = resp_with_eot[:block_size]
-            p_ids = p_ids[-1:]
-        else:
-            p_ids = p_ids[-max_prompt:]
-
-        full = p_ids + resp_with_eot
+        full = p_ids[-max_prompt:] + resp_with_eot
         x_ids = full[:-1]
         y_ids = full[1:]
-        mask_len = min(len(p_ids) - 1, len(y_ids) - 1)
-        for i in range(mask_len):
-            y_ids[i] = -1
+        mask_len = min(len(p_ids[-max_prompt:]) - 1, len(y_ids) - 1)
+        if mask_len > 0:
+            y_ids[:mask_len] = [-1] * mask_len
         if x_ids and any(target != -1 for target in y_ids):
             examples.append((x_ids, y_ids))
 
@@ -299,9 +281,7 @@ def _estimate_sft_loss(
     pad_id: int,
 ) -> dict[str, float]:
     out: dict[str, float] = {}
-    was_training = model.training
-    model.eval()
-    try:
+    with eval_mode(model):
         for split_name, examples in splits.items():
             eval_gen = (
                 torch.Generator().manual_seed(sft_cfg.seed)
@@ -324,10 +304,75 @@ def _estimate_sft_loss(
             out[split_name] = float(
                 accelerator.reduce(mean_loss, reduction="mean").item()
             )
-    finally:
-        if was_training:
-            model.train()
     return out
+
+
+def load_eot_stage(
+    init_from: str,
+    data_path: Path,
+    dropout: float,
+    stage_name: str,
+) -> tuple[
+    TrainConfig,
+    GPT,
+    int,
+    int,
+    Callable[[str], list[int]],
+    Callable[[list[int]], str],
+]:
+    """Load checkpoint, resolve tokenizer, and require <|endoftext|> support."""
+    ckpt_dir = Path(init_from)
+    ckpt_cfg, model = load_checkpoint(ckpt_dir, dropout=dropout)
+    meta_path = resolve_meta_path(ckpt_cfg, data_path=data_path)
+    eot_id = get_eot_token_id(meta_path)
+    if eot_id is None:
+        raise ValueError(
+            f"{stage_name} requires a tokenizer with <|endoftext|> ('bpe' or 'gpt2'); "
+            f"checkpoint {ckpt_dir} uses {ckpt_cfg.tokenizer!r}"
+        )
+    tok_vocab_size, encode, decode = load_tokenizer(meta_path)
+    return ckpt_cfg, model, eot_id, tok_vocab_size, encode, decode
+
+
+@torch.no_grad()
+def generate_eval_completions(
+    model: GPT,
+    prompts: list[str],
+    encode: Callable[[str], list[int]],
+    decode: Callable[[list[int]], str],
+    eot_id: int,
+    tok_vocab_size: int,
+    device: torch.device,
+    mixed_precision: str,
+    *,
+    max_new_tokens: int,
+    temperature: float,
+    top_k: int | None,
+    seed: int,
+) -> list[tuple[str, bool]]:
+    """Generate evaluation completions and return (decoded_text, stopped_cleanly) pairs."""
+    if not prompts:
+        return []
+    prompt_limit = max(1, model.config.block_size - max_new_tokens)
+    results: list[tuple[str, bool]] = []
+    with eval_mode(model), autocast_context(device, mixed_precision):
+        for offset, prompt in enumerate(prompts):
+            p_ids = encode(prompt)[-prompt_limit:]
+            if not p_ids:
+                continue
+            x = torch.tensor(p_ids, dtype=torch.long, device=device).unsqueeze(0)
+            out = model.generate(
+                x,
+                max_new_tokens,
+                temperature=temperature,
+                top_k=top_k,
+                valid_vocab_size=tok_vocab_size,
+                stop_token_id=eot_id,
+                seed=seed + offset,
+            )
+            gen_ids = out[0, x.size(1) :].tolist()
+            results.append((decode(gen_ids), 0 < len(gen_ids) < max_new_tokens))
+    return results
 
 
 @torch.no_grad()
@@ -344,73 +389,37 @@ def evaluate_turn_metrics(
     seed: int = 42,
 ) -> dict[str, float]:
     """Measure clean EOT turn-stopping rate and single-speaker discipline on val cues."""
-    if not prompts:
-        return {}
-    amp_dtype = _AMP_DTYPES.get(mixed_precision)
-    amp_ctx = (
-        torch.autocast(device_type=device.type, dtype=amp_dtype)
-        if amp_dtype is not None and device.type in {"cuda", "mps"}
-        else nullcontext()
+    completions = generate_eval_completions(
+        model,
+        prompts,
+        encode,
+        decode,
+        eot_id,
+        tok_vocab_size,
+        device,
+        mixed_precision,
+        max_new_tokens=max_new_tokens,
+        temperature=0.8,
+        top_k=50,
+        seed=seed,
     )
-    was_training = model.training
-    model.eval()
-    clean_stops = 0
-    no_leaks = 0
-    evaluated = 0
-    try:
-        prompt_limit = (
-            model.config.block_size - max_new_tokens
-            if model.config.block_size > max_new_tokens
-            else model.config.block_size
-        )
-        with amp_ctx:
-            for offset, prompt in enumerate(prompts):
-                p_ids = encode(prompt)[-prompt_limit:]
-                if not p_ids:
-                    continue
-                x = torch.tensor(p_ids, dtype=torch.long, device=device).unsqueeze(0)
-                out = model.generate(
-                    x,
-                    max_new_tokens,
-                    temperature=0.8,
-                    top_k=50,
-                    valid_vocab_size=tok_vocab_size,
-                    stop_token_id=eot_id,
-                    seed=seed + offset,
-                )
-                gen_ids = out[0, x.size(1) :].tolist()
-                stopped_cleanly = len(gen_ids) < max_new_tokens and len(gen_ids) > 0
-                gen_text = decode(gen_ids)
-                leaked = bool(_SPEAKER_LEAK_RE.search("\n" + gen_text))
-                if stopped_cleanly:
-                    clean_stops += 1
-                if not leaked:
-                    no_leaks += 1
-                evaluated += 1
-    finally:
-        if was_training:
-            model.train()
-
-    if evaluated == 0:
+    if not completions:
         return {}
-    return {
-        "clean_stop_rate": clean_stops / evaluated,
-        "no_leak_rate": no_leaks / evaluated,
-    }
-
-
-def _resolve_meta_path(ckpt_cfg: TrainConfig, data_path: Path) -> Path | None:
-    if ckpt_cfg.tokenizer == "gpt2":
-        return None
-    if ckpt_cfg.meta_path.is_file():
-        return ckpt_cfg.meta_path
-    fallback = data_path / ckpt_cfg.meta_path.relative_to(ckpt_cfg.data_path)
-    return fallback if fallback.is_file() else None
+    clean_stops = sum(1 for _, stopped in completions if stopped)
+    no_leaks = sum(
+        1 for text, _ in completions if not SPEAKER_LEAK_RE.search("\n" + text)
+    )
+    n = len(completions)
+    return {"clean_stop_rate": clean_stops / n, "no_leak_rate": no_leaks / n}
 
 
 def _build_train_view(ckpt_cfg: TrainConfig, sft_cfg: SFTConfig) -> TrainConfig:
-    assert sft_cfg.device is not None and sft_cfg.mixed_precision is not None
-    assert sft_cfg.lr_decay_iters is not None
+    if (
+        sft_cfg.device is None
+        or sft_cfg.mixed_precision is None
+        or sft_cfg.lr_decay_iters is None
+    ):
+        raise ValueError("SFTConfig runtime fields must be initialized")
     return replace(
         ckpt_cfg,
         data_path=sft_cfg.data_path,
@@ -446,17 +455,9 @@ def train_sft(
     list[dict[str, float | int]],
 ]:
     """Run Stage 2 SFT on a pretrained checkpoint and return trained artifacts."""
-    ckpt_dir = Path(sft_cfg.init_from)
-    ckpt_cfg, model = load_checkpoint(ckpt_dir, dropout=sft_cfg.dropout)
-    meta_path = _resolve_meta_path(ckpt_cfg, sft_cfg.data_path)
-    eot_id = get_eot_token_id(meta_path)
-    if eot_id is None:
-        raise ValueError(
-            "Stage 2 SFT requires a tokenizer with <|endoftext|> ('bpe' or 'gpt2'); "
-            f"checkpoint {ckpt_dir} uses {ckpt_cfg.tokenizer!r}"
-        )
-    tok_vocab_size, encode, decode = load_tokenizer(meta_path)
-
+    ckpt_cfg, model, eot_id, tok_vocab_size, encode, decode = load_eot_stage(
+        sft_cfg.init_from, sft_cfg.data_path, sft_cfg.dropout, "Stage 2 SFT"
+    )
     train_view = _build_train_view(ckpt_cfg, sft_cfg)
     accelerator = accelerator or build_accelerator(train_view)
     if sft_cfg.seed is not None:
@@ -465,8 +466,7 @@ def train_sft(
     if sft_cfg.data_file is not None:
         raw_splits = load_jsonl_pairs(sft_cfg.data_file)
     else:
-        ds = download(train_view)
-        raw_splits = extract_dialogue_pairs(ds)
+        raw_splits = extract_dialogue_pairs(download(train_view))
 
     encoded_splits = {
         split: encode_sft_pairs(pairs, encode, eot_id, model.config.block_size)
@@ -478,13 +478,14 @@ def train_sft(
         sft_cfg.weight_decay, sft_cfg.learning_rate, (0.9, 0.99)
     )
     accelerator.print(
-        f"\nSFT on {accelerator.device} from {ckpt_dir.name} "
+        f"\nSFT on {accelerator.device} from {Path(sft_cfg.init_from).name} "
         f"(train_pairs={len(encoded_splits['train']):,}, val_pairs={len(encoded_splits['val']):,}, "
         f"mixed_precision={accelerator.mixed_precision})"
     )
     model, optimizer = accelerator.prepare(model, optimizer)
     unwrapped_base = accelerator.unwrap_model(model, keep_torch_compile=False)
-    assert isinstance(unwrapped_base, GPT)
+    if not isinstance(unwrapped_base, GPT):
+        raise TypeError(f"Expected GPT model, got {type(unwrapped_base).__name__}")
 
     train_gen = (
         torch.Generator().manual_seed(sft_cfg.seed + accelerator.process_index * 1000)
@@ -497,6 +498,7 @@ def train_sft(
     history: list[dict[str, float | int]] = []
     norm_tensor: torch.Tensor | None = None
     model.train()
+    sync_device(accelerator.device)
     t_log = time.perf_counter()
 
     for iter_num in range(sft_cfg.max_iters):
@@ -524,17 +526,19 @@ def train_sft(
             optimizer.zero_grad(set_to_none=True)
 
         if iter_num % sft_cfg.log_iters == 0 or iter_num == sft_cfg.max_iters - 1:
+            sync_device(accelerator.device)
             losses = _estimate_sft_loss(
                 sft_cfg, accelerator, model, encoded_splits, eot_id
             )
             norm = float(norm_tensor.item()) if norm_tensor is not None else 0.0
+            turn_metrics: dict[str, float] = {}
             turn_msg = ""
             if (
                 accelerator.is_main_process
                 and eval_prompts
                 and (iter_num == 0 or iter_num == sft_cfg.max_iters - 1)
             ):
-                metrics = evaluate_turn_metrics(
+                turn_metrics = evaluate_turn_metrics(
                     unwrapped_base,
                     eval_prompts,
                     encode,
@@ -545,10 +549,11 @@ def train_sft(
                     train_view.mixed_precision,
                     seed=sft_cfg.seed if sft_cfg.seed is not None else 42,
                 )
-                if metrics:
+                if turn_metrics:
+                    metrics = turn_metrics
                     turn_msg = (
-                        f", clean_stop {metrics['clean_stop_rate']:.0%}, "
-                        f"no_leak {metrics['no_leak_rate']:.0%}"
+                        f", clean_stop {turn_metrics['clean_stop_rate']:.0%}, "
+                        f"no_leak {turn_metrics['no_leak_rate']:.0%}"
                     )
             dt = max(time.perf_counter() - t_log, 1e-9)
             accelerator.print(
@@ -562,23 +567,17 @@ def train_sft(
                     "val_loss": losses["val"],
                     "lr": get_lr(train_view, iter_num),
                     "grad_norm": norm,
+                    **turn_metrics,
                 }
-                entry.update(metrics)
                 history.append(entry)
+            sync_device(accelerator.device)
             t_log = time.perf_counter()
 
     return accelerator, model, train_view, losses, metrics, history
 
 
 def sft_checkpoint_ready(sft_cfg: SFTConfig) -> bool:
-    keys = read_safetensors_keys(sft_cfg.checkpoint_dir / "model.safetensors")
-    saved = read_json(sft_cfg.checkpoint_dir / "config.json")
-    return bool(
-        keys
-        and saved is not None
-        and saved.get("stage") == "sft"
-        and saved.get("fingerprint") == sft_cfg.fingerprint()
-    )
+    return stage_checkpoint_ready(sft_cfg.checkpoint_dir, "sft", sft_cfg.fingerprint())
 
 
 def ensure_sft_checkpoint(
@@ -588,7 +587,9 @@ def ensure_sft_checkpoint(
 ) -> Path:
     """Train and save a Stage 2 SFT checkpoint unless already cached."""
     if not overwrite and sft_checkpoint_ready(sft_cfg):
-        print(f"Using cached SFT checkpoint: {sft_cfg.checkpoint_dir}")
+        log_message(
+            f"Using cached SFT checkpoint: {sft_cfg.checkpoint_dir}", accelerator
+        )
         return sft_cfg.checkpoint_dir
 
     acc, model, train_view, losses, metrics, history = train_sft(
@@ -607,27 +608,6 @@ def ensure_sft_checkpoint(
             "metrics": metrics,
             "sft_config": sft_cfg.to_dict(),
         },
-    )
-
-
-def _resolve_base_checkpoint(init_from: Path | None, data_path: Path) -> Path:
-    if init_from is not None:
-        if init_from.is_dir():
-            return init_from
-        named = data_path / "checkpoints" / init_from
-        if named.is_dir():
-            return named
-        raise FileNotFoundError(f"Base checkpoint not found: {init_from}")
-
-    runs = [r for r in list_checkpoints(data_path) if r["stage"] == "pretrain"]
-    if not runs:
-        runs = list_checkpoints(data_path)
-    if runs:
-        chosen = runs[0]["path"]
-        print(f"Using base checkpoint: {chosen}")
-        return chosen
-    raise FileNotFoundError(
-        f"No checkpoints found in {data_path / 'checkpoints'}; run `uv run python src/train.py` first."
     )
 
 
@@ -650,7 +630,9 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
-        base_dir = _resolve_base_checkpoint(args.init_from, args.data_path)
+        base_dir = resolve_checkpoint(
+            args.init_from, args.data_path, preferred_stages=("pretrain",)
+        )
         sft_cfg = SFTConfig(
             init_from=str(base_dir),
             data_file=args.data,
