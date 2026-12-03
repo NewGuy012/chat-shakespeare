@@ -1,6 +1,6 @@
 # How Chat Shakespeare Works: A Beginner's Guide to Building an LLM
 
-Chat Shakespeare is a minimal, from-scratch **GPT (Generative Pre-trained Transformer)** written in ~2,950 lines of readable Python across six modules in [`src/`](../src). It uses the exact same core architecture as GPT-2 and modern Large Language Models (LLMs) — just scaled down so you can train one on your own laptop, inspect every line of code, and learn by experimenting.
+Chat Shakespeare is a minimal, from-scratch **GPT (Generative Pre-trained Transformer)** written in ~4,590 lines of readable Python across eight modules in [`src/`](../src). It implements the exact same **Pretraining → SFT → Verifiable-Reward RL** pipeline used by modern Large Language Models (LLMs) — just scaled down so you can train one on your own laptop, inspect every line of code, and learn by experimenting.
 
 You don't need a PhD or a heavy math background to follow along. If you know basic Python and have heard of arrays (tensors), you're ready.
 
@@ -32,7 +32,7 @@ You don't need a PhD or a heavy math background to follow along. If you know bas
   - [Post-Training with Reinforcement Learning: Alignment and Reasoning](#post-training-with-reinforcement-learning-alignment-and-reasoning)
   - [Latest Neural Network Architectures: MoE, Smarter Attention, and Beyond](#latest-neural-network-architectures-moe-smarter-attention-and-beyond)
   - [From Model to Agent: Harnesses, MCP, Skills, and Orchestration](#from-model-to-agent-harnesses-mcp-skills-and-orchestration)
-- [Learn by Doing: 6 Hands-On Experiments](#learn-by-doing-6-hands-on-experiments)
+- [Learn by Doing: 8 Hands-On Experiments](#learn-by-doing-8-hands-on-experiments)
 - [Code Reading Map](#code-reading-map)
 - [Hyperparameter Cheat Sheet](#hyperparameter-cheat-sheet)
 
@@ -68,9 +68,10 @@ flowchart LR
 [`main.py`](../main.py) wires all four stages together inside an interactive [marimo](https://marimo.io) studio:
 1. **Configure** — [`TrainConfig.auto()`](../src/hyperparameters.py#L547-L619) picks hardware-aware defaults for your CPU, Apple Silicon, or CUDA GPU (or points `--text-file` at your own `.txt` corpus).
 2. **Tokenize** — [`prepare_tokens()`](../src/tokenizer.py#L265-L288) downloads Tiny Shakespeare (or splits a custom text file) and tokenizes it once, reusing the cache on future runs.
-3. **Train** — [`ensure_checkpoint()`](../src/train.py#L511-L527) trains the model and saves a fingerprinted checkpoint with step-by-step loss history (or skips straight to the cache).
-4. **Leaderboard & Load** — [`list_checkpoints()`](../src/train.py#L549-L621) ranks local runs by Bits-Per-Byte (BPB), and [`load_checkpoint()`](../src/train.py#L204-L234) loads the selected model into memory alongside its training loss curve.
-5. **Playground & X-Ray** — [`sample()`](../src/sample.py#L161-L222) and [`GPT.inspect()`](../src/model.py#L708-L753) power live generation controls (`temperature`, `top_k`, `top_p`, `seed`, `stop_on_eot`) plus colored token chips, next-token probability bars, and per-head attention heatmaps via [`src/visualize.py`](../src/visualize.py).
+3. **Train** — [`ensure_checkpoint()`](../src/train.py#L514-L530) trains the model and saves a fingerprinted checkpoint with step-by-step loss history (or skips straight to the cache).
+4. **Post-Train (Optional CLI)** — [`src/sft.py`](../src/sft.py) teaches clean single-turn dialogue & `<|endoftext|>` stopping, and [`src/rl.py`](../src/rl.py) runs mini-GRPO to polish 2-line rhyming couplets.
+5. **Leaderboard & Load** — [`list_checkpoints()`](../src/train.py#L582-L657) ranks local runs across `pretrain`, `sft`, and `rl` stages, and [`load_checkpoint()`](../src/train.py#L204-L234) loads the selected model alongside its stage-specific training curves.
+6. **Playground & X-Ray** — [`sample()`](../src/sample.py#L161-L222) and [`GPT.inspect()`](../src/model.py#L708-L753) power live generation controls (`temperature`, `top_k`, `top_p`, `seed`, `stop_on_eot`) plus colored token chips, next-token probability bars, and per-head attention heatmaps via [`src/visualize.py`](../src/visualize.py).
 
 ---
 
@@ -409,7 +410,7 @@ Modern LLM training uses a few practical tricks so bigger models run fast on mod
 
 ### 4.5 Smart Caching, Portable Checkpoints, and Leaderboard
 
-> **Code:** [`TrainConfig.fingerprint`](../src/hyperparameters.py#L432-L478), [`save_checkpoint`](../src/train.py#L452-L487), [`checkpoint_ready`](../src/train.py#L490-L508), [`ensure_checkpoint`](../src/train.py#L511-L527), and [`list_checkpoints`](../src/train.py#L549-L621)
+> **Code:** [`TrainConfig.fingerprint`](../src/hyperparameters.py#L432-L478), [`save_checkpoint`](../src/train.py#L452-L490), [`checkpoint_ready`](../src/train.py#L493-L511), [`ensure_checkpoint`](../src/train.py#L514-L530), and [`list_checkpoints`](../src/train.py#L582-L657)
 
 Experimenting with LLMs is way more fun when you don't accidentally overwrite yesterday's best run or wait for unchanged steps to redo work. Everything Chat Shakespeare saves lives cleanly under `data/`:
 
@@ -427,9 +428,9 @@ data/
         └── config.json                    # Portable config, fingerprint, losses (+ val_bpb), & history
 ```
 
-- **Fingerprinted runs**: [`TrainConfig.fingerprint()`](../src/hyperparameters.py#L432-L478) hashes every training-relevant hyperparameter (architecture, tokenizer, corpus ID, block size, learning rate, batch size, seed, etc.) into a deterministic SHA-256 digest while ignoring non-training knobs like `log_iters`, `eval_iters`, `compile`, and `data_path`. Change a hyperparameter and you automatically get a fresh folder; re-run the same config and [`ensure_checkpoint()`](../src/train.py#L511-L527) skips straight to the cached checkpoint!
-- **Integrity checks & portability**: [`checkpoint_ready()`](../src/train.py#L490-L508) verifies that `model.safetensors` has valid headers and a matching fingerprint before trusting the cache. [`TrainConfig.to_dict()`](../src/hyperparameters.py#L519-L527) omits machine-local `data_path` and `text_file` paths when writing `config.json`, so you can copy any checkpoint folder to another machine and [`load_checkpoint()`](../src/train.py#L204-L234) still knows where to find `data/`.
-- **Local leaderboard**: [`list_checkpoints()`](../src/train.py#L549-L621) scans `data/checkpoints/` (also exposed via `python src/sample.py --list` and the marimo studio) and ranks runs by `val_bpb` (falling back to `val_loss`).
+- **Fingerprinted runs**: [`TrainConfig.fingerprint()`](../src/hyperparameters.py#L432-L478) hashes every training-relevant hyperparameter (architecture, tokenizer, corpus ID, block size, learning rate, batch size, seed, etc.) into a deterministic SHA-256 digest while ignoring non-training knobs like `log_iters`, `eval_iters`, `compile`, and `data_path`. Change a hyperparameter and you automatically get a fresh folder; re-run the same config and [`ensure_checkpoint()`](../src/train.py#L514-L530) skips straight to the cached checkpoint!
+- **Integrity checks & portability**: [`checkpoint_ready()`](../src/train.py#L493-L511) verifies that `model.safetensors` has valid headers and a matching fingerprint before trusting the cache. [`TrainConfig.to_dict()`](../src/hyperparameters.py#L519-L527) omits machine-local `data_path` and `text_file` paths when writing `config.json`, so you can copy any checkpoint folder to another machine and [`load_checkpoint()`](../src/train.py#L204-L234) still knows where to find `data/`.
+- **Local leaderboard**: [`list_checkpoints()`](../src/train.py#L582-L657) scans `data/checkpoints/` (also exposed via `python src/sample.py --list` and the marimo studio) and ranks `pretrain` runs by `val_bpb`, `sft` runs by masked `val_loss`, and `rl` runs by mean `reward`.
 - **Force a rebuild**: pass `--overwrite` on the CLI (or flip `overwrite_tokens = True` / `overwrite_training = True` in [`main.py`](../main.py)) whenever you want to re-run from scratch for the exact same config.
 
 ---
@@ -470,16 +471,14 @@ Prompt:  "\nROMEO:"
 
 ## Beyond Chat Shakespeare: How Frontier LLMs Like Gemini 4 Are Trained
 
-Everything you have built so far in Steps 1–5 is **Stage 1 (Pretraining)**: teaching a Transformer to predict the next token from raw text. The result is called a **base model**.
+Everything you built in Steps 1–5 covers **Stage 1 (Pretraining)**: teaching a Transformer to predict the next token from raw text. The result is a **base model** — a powerful autocomplete engine that rambles across speakers forever instead of stopping cleanly after one turn.
 
-A base model is a powerful autocomplete engine, not yet a conversational assistant. Give Chat Shakespeare `"ROMEO:\n"` and it happily continues a play; give a base model `"What is the capital of France?"` and it might just autocomplete `"What is the capital of Spain?"` like a list of quiz questions!
-
-Frontier LLMs like **Gemini 4** start with this exact same next-token prediction foundation — and then expand it across **scale**, **post-training stages**, **newer neural network architectures**, and the **agent software ecosystem** wrapped around the model:
+Frontier LLMs like **Gemini 4** start with this exact same next-token prediction foundation, add **Stage 2 (SFT)** and **Stage 3 (RL)** — both of which you can now run right inside Chat Shakespeare via [`src/sft.py`](../src/sft.py) and [`src/rl.py`](../src/rl.py) — and scale up across **compute**, **newer architectures**, and **agent harnesses**:
 
 ```mermaid
 flowchart LR
-    A["1. Pretraining (Chat Shakespeare stops here)"] --> B["2. Supervised Fine-Tuning (SFT)"]
-    B --> C["3. RL (Alignment and Reasoning)"]
+    A["1. Pretraining (src/train.py)"] --> B["2. Supervised Fine-Tuning (src/sft.py)"]
+    B --> C["3. Verifiable-Reward RL (src/rl.py)"]
     C --> D["Frontier LLM (e.g., Gemini 4)"]
     D --> E["Agent System (Harness, MCP, Skills)"]
 ```
@@ -488,7 +487,7 @@ Before diving into each upgrade, here is how Chat Shakespeare compares side-by-s
 
 | Dimension | Chat Shakespeare (This Repo) | Frontier LLMs (e.g., Gemini 4) |
 | :--- | :--- | :--- |
-| **Training stage** | Pretraining only (base model) | Pretraining + Long-context + SFT + Reinforcement Learning |
+| **Training stage** | Pretraining (`train.py`) + Dialogue SFT (`sft.py`) + Couplet GRPO (`rl.py`) | Pretraining + Long-context + SFT + Reinforcement Learning |
 | **Training data** | ~1.1 MB of Tiny Shakespeare (~0.3M–1.1M tokens) | Trillions of curated tokens across web text, code, math, images, audio, and video |
 | **Modalities** | Text only | **Natively multimodal** (text, images, audio, video, PDFs in one model) |
 | **Context window (`block_size`)** | 128–256 tokens (a few paragraphs) | Up to **1 million tokens** (entire codebases, books, or hours of video) |
@@ -521,15 +520,18 @@ The trick is surprisingly close to what you already built:
 3. **Mask the Loss on User Turns**: SFT runs the **exact same next-token cross-entropy loss** as pretraining (usually with a smaller learning rate so the model keeps its pretrained knowledge), with one crucial twist: loss is **only computed on the `<|assistant|>` tokens** while user and system tokens are ignored. The model isn't graded on guessing what the user will ask — only on giving a great answer and knowing when to emit `<|end|>` to stop talking!
 4. **Tool Use & Agentic Workflows**: Using this same template idea, SFT can also teach a model special syntax to call external tools — running code, searching the web, reading files, or calling APIs — pausing to inspect the tool's output before answering.
 
-> **Could you extend Chat Shakespeare with SFT?**  
-> Yes! Because SFT uses the exact same GPT architecture and training loop, a great next project after mastering this repo is starting from a pretrained checkpoint (`--init-from gpt2` or your own scratch run), wrapping Q&A pairs in `<|user|>` / `<|assistant|>` tags, masking out the user tokens with `F.cross_entropy(..., ignore_index=-100)`, and fine-tuning a mini conversational Shakespeare bot!
+> **Run Stage 2 right in this repo ([`src/sft.py`](../src/sft.py)):**  
+> [`extract_dialogue_pairs()`](../src/sft.py#L178-L199) parses ~7,372 consecutive `(Speaker A cue → Speaker B reply)` turns directly out of Tiny Shakespeare (or loads custom `--data pairs.jsonl`), [`encode_sft_pairs()`](../src/sft.py#L235-L268) masks prompt and padding targets to `-1` (reusing `F.cross_entropy(..., ignore_index=-1)` in [`GPT.forward`](../src/model.py#L458-L463)), and trains the model to answer as Speaker B and emit `<|endoftext|>` when finished!
 
 ### Post-Training with Reinforcement Learning: Alignment and Reasoning
 
 SFT teaches a model *how* to talk like an assistant by imitating example answers. But imitation alone has two limits: a model can sound polite while confidently making things up, and it struggles when a hard problem requires planning, trial-and-error, or self-correction. That is where **Reinforcement Learning (RL)** comes in.
 
 - **Preference Alignment (RLHF & DPO)**: Instead of writing one "perfect" answer for every prompt, humans (and carefully calibrated AI judges) compare two candidate responses from the model and pick which one is more helpful, accurate, steerable, and safe. Methods like **RLHF** (*Reinforcement Learning from Human Feedback*, using a learned reward model) and **DPO** (*Direct Preference Optimization*, which optimizes directly on preference pairs) nudge the model's probabilities toward better answers and away from unhelpful or fabricated ones.
-- **RL for Reasoning & "Thinking Tokens"**: One of the biggest breakthroughs behind modern frontier models like Gemini 4 is training with **verifiable rewards** on tasks with objective pass/fail checks — like math problems with exact answers, logic puzzles, or software engineering tasks backed by automated test suites. When the model is rewarded purely for arriving at a verified right answer, it learns to spend internal **"thinking tokens"** before replying: breaking tough problems into steps, testing hypotheses, catching bugs in its own draft, and self-correcting. Modern models can even adjust their **thinking budget** on the fly — answering simple questions immediately while dedicating deep internal reasoning to hard ones.
+- **RL for Reasoning & Verifiable Rewards (GRPO)**: One of the biggest breakthroughs behind modern frontier models like Gemini 4 is training with **verifiable rewards** on tasks with objective pass/fail checks — like math problems with exact answers, logic puzzles, or software engineering tasks backed by automated test suites. When the model is rewarded purely for arriving at a verified right answer, it learns to spend internal **"thinking tokens"** before replying: breaking tough problems into steps, testing hypotheses, catching bugs in its own draft, and self-correcting. Modern models can even adjust their **thinking budget** on the fly — answering simple questions immediately while dedicating deep internal reasoning to hard ones.
+
+> **Run Stage 3 right in this repo ([`src/rl.py`](../src/rl.py)):**  
+> [`train_rl()`](../src/rl.py#L374-L555) implements a ~150-line **mini-GRPO** loop with zero reward model or critic: for each Shakespeare cue, it generates `G = 8` completions in parallel, scores them with a deterministic Python **2-line rhyming couplet rubric** ([`score_couplet()`](../src/rl.py#L155-L211)), normalizes advantages within the group, and optimizes [`grpo_loss()`](../src/rl.py#L234-L261) with a non-negative KL penalty against a frozen reference copy. Pass `--kl-coef 0.0` to watch **reward hacking** happen live!
 
 ### Latest Neural Network Architectures: MoE, Smarter Attention, and Beyond
 
@@ -567,7 +569,7 @@ As you explore further beyond Chat Shakespeare, you will also run into these clo
 
 ---
 
-## Learn by Doing: 6 Hands-On Experiments
+## Learn by Doing: 8 Hands-On Experiments
 
 The best way to understand LLMs is to poke them and watch what breaks or improves. Launch the interactive notebook:
 
@@ -609,6 +611,25 @@ uv run python src/train.py --init-from gpt2 --lr 3e-4 --max-iters 200
 ```
 - **What to watch:** Compare how quickly a pretrained model adapts to Shakespearean English compared to training from scratch! *(You can also compare classic GPT-2 vs. modern blocks from scratch using `--arch gpt2`, or keep fine-tuning any saved run with `--init-from data/checkpoints/<run>`.)*
 
+### Experiment 7: Turn Your Autocomplete Engine into a Scene Partner (Stage 2 SFT)
+The pretrained model knows Shakespeare's style, yet when given a cue like `"First Citizen:\n...\n\nAll:\n"`, it keeps rambling across multiple characters forever. Run Stage 2 SFT:
+```bash
+uv run python src/sft.py --max-iters 150
+uv run python src/sample.py --interactive --stop-on-eot
+```
+- **What to watch:** Compare Step 0 (`clean_stop_rate` ~`0%`) vs. Step 149 (`clean_stop_rate` jumping dramatically while masked `val loss` drops), and select the `[sft]` checkpoint in [`main.py`](../main.py) to test single-turn dialogue live!
+
+### Experiment 8: Teach Rhyming Couplets with RL — and Trigger Reward Hacking! (Stage 3 GRPO)
+Next, run verifiable-reward RL starting from your SFT checkpoint so the model learns to answer in 2-line rhyming Shakespearean couplets:
+```bash
+# Regularized GRPO (kl_coef=0.05 keeps English fluent while raising couplet reward)
+uv run python src/rl.py --max-iters 60
+
+# Now disable the KL penalty to witness reward hacking firsthand:
+uv run python src/rl.py --max-iters 60 --kl-coef 0.0
+```
+- **What to watch:** Open [`main.py`](../main.py) and inspect the RL reward/rubric chart (`Reward`, `Clean Stop`, `2-Line`, `Rhyme`). With `--kl-coef 0.0`, reward shoots up while `kl` explodes and outputs collapse into degenerate formatting tricks—demonstrating why every real RL run needs KL regularization!
+
 ---
 
 ## Code Reading Map
@@ -620,11 +641,13 @@ Want to read the entire implementation top to bottom? Here is the gentlest order
 | 1 | [`src/hyperparameters.py`](../src/hyperparameters.py) | 619 | Shared constants, presets, validation, atomic I/O, `corpus_id` hashing, and cache fingerprinting |
 | 2 | [`src/tokenizer.py`](../src/tokenizer.py) | 411 | Tiny Shakespeare & `--text-file` loading, BPE / char / GPT-2 encoding, BPB metric, and `safetensors` cache |
 | 3 | [`src/model.py`](../src/model.py) | 753 | `modern` & `gpt2` blocks, `KVCache`, streaming/top-p/greedy generation, `inspect`, and `from_pretrained` |
-| 4 | [`src/train.py`](../src/train.py) | 692 | Unified `TokenBatcher`, cosine LR, `Accelerate` loop, BPB & history logging, leaderboard, and CLI |
-| 5 | [`src/sample.py`](../src/sample.py) | 408 | Checkpoint loading, UTF-8-safe streaming, interactive REPL, leaderboard `--list`, and sampling CLI |
-| 6 | [`src/visualize.py`](../src/visualize.py) | 268 | Altair loss curves, next-token probability bars, attention heatmaps, leaderboard table, and token chips |
-| 7 | [`main.py`](../main.py) | 496 | Reactive marimo studio wiring training, checkpoint picker, loss curves, playground, and X-Ray |
-| 8 | [`tests/test_pipeline.py`](../tests/test_pipeline.py) | 1,024 | Unit and E2E tests covering tokenizers, custom text, BPB, streaming, inspection, charts, CLI, and MPS |
+| 4 | [`src/train.py`](../src/train.py) | 728 | Unified `TokenBatcher`, cosine LR, `Accelerate` loop, BPB & history logging, stage-aware leaderboard, and CLI |
+| 5 | [`src/sft.py`](../src/sft.py) | 676 | Stage 2 dialogue-turn SFT with `-1` target masking, turn metrics, caching, and CLI |
+| 6 | [`src/rl.py`](../src/rl.py) | 662 | Stage 3 mini-GRPO with verifiable couplet rubric, `k3` KL penalty, batched rollouts, and CLI |
+| 7 | [`src/sample.py`](../src/sample.py) | 413 | Checkpoint loading, UTF-8-safe streaming, interactive REPL, leaderboard `--list`, and sampling CLI |
+| 8 | [`src/visualize.py`](../src/visualize.py) | 327 | Altair loss & RL reward curves, next-token probability bars, attention heatmaps, leaderboard, and token chips |
+| 9 | [`main.py`](../main.py) | 544 | Reactive marimo studio wiring training, stage-aware leaderboard/charts, playground, and X-Ray |
+| 10 | [`tests/test_pipeline.py`](../tests/test_pipeline.py) | 1,402 | Unit and E2E tests covering tokenizers, pretraining, SFT, GRPO RL, streaming, inspection, charts, CLI, and MPS |
 
 ---
 

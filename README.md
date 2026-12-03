@@ -16,11 +16,11 @@
   <a href="https://molab.marimo.io/github/NewGuy012/chat-shakespeare/blob/master/main.py"><img src="https://marimo.io/molab-shield.svg" alt="Open in molab" /></a>
 </p>
 
-- **Notebook or terminal**: Run [`main.py`](main.py) as an interactive marimo studio (checkpoint leaderboard, loss curves, and token/attention X-Ray), or use the [`src/train.py`](src/train.py) and [`src/sample.py`](src/sample.py) CLIs.
+- **Notebook or terminal**: Run [`main.py`](main.py) as an interactive marimo studio (checkpoint leaderboard, loss/reward curves, and token/attention X-Ray), or use the CLI scripts in [`src/`](src).
 - **Works on your hardware**: Automatically picks a good model size and speed settings for your CPU, Mac (Apple Silicon), or NVIDIA GPU.
-- **From scratch, GPT-2, or your own text**: Train a mini-GPT from scratch on Tiny Shakespeare, bring your own `.txt` corpus (`--text-file`), or start from pretrained GPT-2 weights.
+- **Full 3-stage pipeline**: Pretrain from scratch (or on `--text-file`), fine-tune dialogue turns with **SFT** ([`src/sft.py`](src/sft.py)), and polish rhyming couplets with **mini-GRPO RL** ([`src/rl.py`](src/rl.py)).
 
-> **New to LLMs?** Read **[`docs/concepts.md`](docs/concepts.md)** for a plain-English guide to how GPT works (tokens, attention, training, and text generation), 6 hands-on experiments, and how modern frontier LLMs build on these basics.
+> **New to LLMs?** Read **[`docs/concepts.md`](docs/concepts.md)** for a plain-English guide to how GPT works (tokens, attention, pretraining, SFT, RL, and text generation), 8 hands-on experiments, and how modern frontier LLMs build on these basics.
 
 | Interactive marimo notebook ([`main.py`](main.py)) | Terminal training & text generation on Mac (Apple Silicon) |
 | :---: | :---: |
@@ -62,9 +62,16 @@ uv run python src/sample.py --interactive
 uv run python src/sample.py --list
 ```
 
-Want to train on your own text file, or fine-tune pretrained GPT-2 instead?
+Want to run Stage 2 (**SFT** for single-turn dialogue), Stage 3 (**RL / mini-GRPO** for 2-line rhyming couplets), train on your own text file, or fine-tune pretrained GPT-2?
 
 ```bash
+# Stage 2: Teach single-turn dialogue & clean <|endoftext|> stopping (zero extra data)
+uv run python src/sft.py --max-iters 150
+
+# Stage 3: Optimize 2-line rhyming couplets via verifiable-reward GRPO (try --kl-coef 0.0 to see reward hacking!)
+uv run python src/rl.py --max-iters 60
+
+# Bring your own text file, or fine-tune pretrained GPT-2
 uv run python src/train.py --text-file path/to/corpus.txt
 uv run python src/train.py --init-from gpt2 --lr 3e-4
 ```
@@ -86,6 +93,8 @@ uv run accelerate launch --cpu src/train.py
 
 # See all command-line options
 uv run python src/train.py --help
+uv run python src/sft.py --help
+uv run python src/rl.py --help
 uv run python src/sample.py --help
 
 # Run tests
@@ -107,8 +116,8 @@ The code automatically scales the model to fit your device (and adjusts batch si
 | NVIDIA GPU | ~11.02M params (`6` layers) | 256 tokens | Fast 16-bit (`bf16` / `fp16`) |
 
 - [`main.py`](main.py) — Interactive marimo studio (configure, train, leaderboard, playground, and X-Ray)
-- [`src/`](src) — Core Python code for tokenizing, model building, training, sampling CLI, and charts
-- [`docs/concepts.md`](docs/concepts.md) — Beginner's guide, 6 hands-on experiments, full [hardware preset details](docs/concepts.md#44-hardware-tricks-presets-mixed-precision-accumulation-and-accelerate), and [code reading map](docs/concepts.md#code-reading-map)
+- [`src/`](src) — Core Python code for tokenizing, model building, pretraining, SFT, RL, sampling CLI, and charts
+- [`docs/concepts.md`](docs/concepts.md) — Beginner's guide, 8 hands-on experiments, full [hardware preset details](docs/concepts.md#44-hardware-tricks-presets-mixed-precision-accumulation-and-accelerate), and [code reading map](docs/concepts.md#code-reading-map)
 - `data/` — Downloaded text, tokens, and saved models (created automatically on first run)
 
 ---
