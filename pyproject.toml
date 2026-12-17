@@ -11,7 +11,8 @@ dependencies = [
     "marimo>=0.26.0",
     "safetensors>=0.8.0",
     "tiktoken>=0.14.0",
-    "tokenizers>=0.23.3",
+    # tokenizers>=1.0.0 removed trainers.BpeTrainer required by tokenize_bpe().
+    "tokenizers>=0.23.3,<1.0.0",
     "torch>=2.15.0",
 ]
 [tool.marimo.runtime]
@@ -23,6 +24,6 @@ pythonpath = ["src"]
 
 [dependency-groups]
 dev = [
-    "ruff>=0.17.6",
-    "ty>=0.0.112",
+    "ruff>=0.17.7",
+    "ty>=1.4.0",
 ]
