@@ -1,6 +1,6 @@
 # Chat Shakespeare Architecture and Guide
 
-Chat Shakespeare is a minimal, from-scratch **GPT (Generative Pre-trained Transformer)** in ~4,490 lines of Python across eight modules in [`src/`](../src). It implements the same **Pretraining → SFT → Verifiable-Reward RL** pipeline used by modern LLMs, scaled down to run on a laptop and stay easy to inspect line by line.
+Chat Shakespeare is a minimal, from-scratch **GPT (Generative Pre-trained Transformer)** in ~4,570 lines of Python across eight modules in [`src/`](../src). It implements the same **Pretraining → SFT → Verifiable-Reward RL** pipeline used by modern LLMs, scaled down to run on a laptop and stay easy to inspect line by line.
 
 ## Contents
 
@@ -229,7 +229,7 @@ Launch the studio with `uv run marimo edit main.py` (changing `TrainConfig` auto
 4. **Goldfish memory**: Compare `block_size=16` vs. `256`—short context handles local spelling but forgets who is speaking.
 5. **Inspect disk artifacts**: Open `data/tokens/bpe-1024/meta.json` (`tokenizer.json`) and `data/checkpoints/<run>/config.json` to see portable configs, fingerprints, BPB stats, and `history`.
 6. **Fine-tune GPT-2**: Run `uv run python src/train.py --init-from gpt2 --lr 3e-4 --max-iters 200` and compare adaptation speed vs. scratch training (or test classic `--arch gpt2` from scratch).
-7. **Stage 2 SFT**: Run `uv run python src/sft.py --max-iters 150` then `uv run python src/sample.py --interactive --stop-on-eot`—watch `clean_stop_rate` climb from ~0% as the model learns to end its turn.
+7. **Stage 2 SFT**: Run `uv run python src/sft.py --max-iters 150`, locate the new `sft-...` checkpoint name with `uv run python src/sample.py --list`, then run `uv run python src/sample.py --checkpoint <sft-dir> --interactive --stop-on-eot`—watch `clean_stop_rate` climb from ~0% as the model learns to end its turn.
 8. **Stage 3 RL & reward hacking**: Run `uv run python src/rl.py --max-iters 60` and inspect the RL chart in [`main.py`](../main.py). Re-run with `--kl-coef 0.0` to watch reward spike while `kl` explodes and outputs collapse into formatting hacks!
 
 ---
@@ -240,16 +240,16 @@ Launch the studio with `uv run marimo edit main.py` (changing `TrainConfig` auto
 
 | Order | File | Lines | Responsibility |
 | :---: | :--- | ---: | :--- |
-| 1 | [`src/hyperparameters.py`](../src/hyperparameters.py) | 664 | Constants, device presets, validation, atomic JSON I/O, `corpus_id` hashing, config fingerprinting |
-| 2 | [`src/tokenizer.py`](../src/tokenizer.py) | 399 | Tiny Shakespeare & `--text-file` loading, BPE / char / GPT-2 tokenizers, BPB, `safetensors` cache |
-| 3 | [`src/model.py`](../src/model.py) | 755 | `modern` & `gpt2` blocks, `KVCache`, streaming/top-p/greedy sampling, `inspect`, `from_pretrained` |
-| 4 | [`src/train.py`](../src/train.py) | 729 | `TokenBatcher`, cosine LR, `Accelerate` loop, BPB & history logging, leaderboard, pretrain CLI |
-| 5 | [`src/sft.py`](../src/sft.py) | 657 | Stage 2 dialogue-turn SFT, `-1` target masking, clean-stop metrics, CLI |
-| 6 | [`src/rl.py`](../src/rl.py) | 595 | Stage 3 mini-GRPO, deterministic couplet rubric, `k3` KL penalty, CLI |
-| 7 | [`src/sample.py`](../src/sample.py) | 372 | Checkpoint resolution, UTF-8 streaming, interactive REPL, `--list`, sampling CLI |
-| 8 | [`src/visualize.py`](../src/visualize.py) | 315 | Altair loss/RL curves, next-token bars, attention heatmaps, leaderboard formatting, token chips |
-| 9 | [`main.py`](../main.py) | 538 | Reactive marimo studio connecting training, leaderboard, playground, and X-Ray |
-| 10 | [`tests/test_pipeline.py`](../tests/test_pipeline.py) | 1,188 | Unit & E2E tests covering tokenizers, pretraining, SFT, RL, streaming, X-Ray, charts, CLI, and MPS |
+| 1 | [`src/hyperparameters.py`](../src/hyperparameters.py) | 735 | Constants, device presets, validation, atomic JSON I/O, `corpus_id` hashing, config fingerprinting |
+| 2 | [`src/tokenizer.py`](../src/tokenizer.py) | 400 | Tiny Shakespeare & `--text-file` loading, BPE / char / GPT-2 tokenizers, BPB, `safetensors` cache |
+| 3 | [`src/model.py`](../src/model.py) | 752 | `modern` & `gpt2` blocks, `KVCache`, streaming/top-p/greedy sampling, `inspect`, `from_pretrained` |
+| 4 | [`src/train.py`](../src/train.py) | 724 | `TokenBatcher`, cosine LR, `Accelerate` loop, BPB & history logging, leaderboard, pretrain CLI |
+| 5 | [`src/sft.py`](../src/sft.py) | 669 | Stage 2 dialogue-turn SFT, `-1` target masking, clean-stop metrics, CLI |
+| 6 | [`src/rl.py`](../src/rl.py) | 594 | Stage 3 mini-GRPO, deterministic couplet rubric, `k3` KL penalty, CLI |
+| 7 | [`src/sample.py`](../src/sample.py) | 375 | Checkpoint resolution, UTF-8 streaming, interactive REPL, `--list`, sampling CLI |
+| 8 | [`src/visualize.py`](../src/visualize.py) | 317 | Altair loss/RL curves, next-token bars, attention heatmaps, leaderboard formatting, token chips |
+| 9 | [`main.py`](../main.py) | 531 | Reactive marimo studio connecting training, leaderboard, playground, and X-Ray |
+| 10 | [`tests/test_pipeline.py`](../tests/test_pipeline.py) | 1,249 | Unit & E2E tests covering tokenizers, pretraining, SFT, RL, streaming, X-Ray, charts, CLI, and MPS |
 
 ### Hyperparameter Cheat Sheet
 

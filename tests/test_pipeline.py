@@ -55,7 +55,6 @@ from tokenizer import (
     tokens_ready,
 )
 from train import (
-    TokenBatcher,
     build_accelerator,
     checkpoint_ready,
     ensure_checkpoint,
@@ -301,6 +300,8 @@ class PipelineTests(unittest.TestCase):
             {"batch_size": True},
             {"learning_rate": 1e-4, "min_lr": 1e-3},
             {"weight_decay": -0.1},
+            {"weight_decay": float("nan")},
+            {"grad_clip": float("inf")},
         )
         for bad in bad_cases:
             with self.assertRaises(ValueError):
@@ -310,12 +311,21 @@ class PipelineTests(unittest.TestCase):
         bad_sample: tuple[dict[str, Any], ...] = (
             {"top_k": 0},
             {"temperature": -0.5},
+            {"temperature": float("nan")},
+            {"temperature": float("inf")},
             {"top_p": 0.0},
             {"top_p": 1.2},
+            {"top_p": float("nan")},
         )
         for bad_s in bad_sample:
             with self.assertRaises(ValueError):
                 SampleConfig(**bad_s)
+        with self.assertRaises(ValueError):
+            SFTConfig(init_from="x", learning_rate=float("nan"))
+        with self.assertRaises(ValueError):
+            RLConfig(init_from="x", kl_coef=float("inf"))
+        with self.assertRaises(ValueError):
+            load_jsonl_pairs(Path("unused.jsonl"), val_fraction=float("nan"))
 
     def test_model_kv_cache_generate_inspect_and_pretrained(self) -> None:
         for arch in ("modern", "gpt2"):
@@ -396,6 +406,8 @@ class PipelineTests(unittest.TestCase):
 
             for fn in (
                 lambda m=model, i=idx: m.generate(i, 1, temperature=-0.1),
+                lambda m=model, i=idx: m.generate(i, 1, temperature=float("nan")),
+                lambda m=model, i=idx: m.generate(i, True),
                 lambda m=model, i=idx: m.generate(i, 1, top_k=0),
                 lambda m=model, i=idx: m.generate(i, 1, top_p=0.0),
                 lambda m=model, i=idx: m(i, pos_offset=-1),
@@ -525,18 +537,32 @@ class PipelineTests(unittest.TestCase):
             ensure_checkpoint(cfg)
             self.assertTrue(checkpoint_ready(cfg))
 
-            # CPU-backed TokenBatcher fallback + early stopping best-val restoration.
+            # CPU-backed TokenBatcher fallback + smaller-context resume + tokenizer guard + early stopping.
             with patch("train._MAX_DEVICE_TOKENS_BYTES", 1):
                 _reset_acc()
                 _, _, cpu_losses = train(_tiny_cfg(tmp, max_iters=2))
                 self.assertIn("val", cpu_losses)
-            bx, by = TokenBatcher(
-                torch.arange(40),
-                batch_size=2,
-                block_size=8,
-                target_device=torch.device("cpu"),
-            ).next_batch()
-            self.assertEqual((bx.shape, by.shape), ((2, 8), (2, 8)))
+
+            _reset_acc()
+            _, resumed_m, resumed_losses = train(
+                _tiny_cfg(
+                    tmp,
+                    block_size=16,
+                    init_from=str(ckpt_dir),
+                    max_iters=2,
+                )
+            )
+            self.assertIn("val", resumed_losses)
+            assert isinstance(resumed_m, GPT)
+            self.assertEqual(resumed_m.config.block_size, 8)
+            with self.assertRaises(ValueError):
+                initialize_model(
+                    TrainConfig(
+                        data_path=tmp_path,
+                        init_from=str(ckpt_dir),
+                        tokenizer="char",
+                    )
+                )
 
             _reset_acc()
             es_cfg = _tiny_cfg(
@@ -612,12 +638,24 @@ class PipelineTests(unittest.TestCase):
                 )
             self.assertEqual(trimmed, ["First", "Firsta"])
 
-            # Checkpoint name traversal rejected; CLI --list, sampling, and --interactive loop.
+            # Checkpoint traversal rejected; CLI --list, incomplete fallback, error exit, and --interactive.
             with self.assertRaises(FileNotFoundError):
                 resolve_checkpoint(Path("../escape"), tmp_path)
 
+            default_cfg = TrainConfig.auto("cpu", data_path=tmp_path)
+            (default_cfg.checkpoint_dir / "model.safetensors").parent.mkdir(
+                parents=True, exist_ok=True
+            )
+            (default_cfg.checkpoint_dir / "model.safetensors").write_bytes(b"partial")
+
+            ext_ckpt = tmp_path / "external_ckpt"
+            ext_ckpt.mkdir()
+            for fn in ("config.json", "model.safetensors"):
+                (ext_ckpt / fn).write_bytes((ckpt_dir / fn).read_bytes())
+
             for cli_cmd in (
                 f"src/sample.py --list --data-path {tmp}",
+                f"src/sample.py --data-path {tmp} --prompt First --max-new-tokens 3 --device cpu",
                 f"src/sample.py --checkpoint {ckpt_dir} --prompt First --max-new-tokens 4 --temperature 0 --top-k 0 --top-p 0 --seed 42 --device cpu",
                 f"src/sample.py --checkpoint {ckpt_dir.name} --data-path {tmp} --max-new-tokens 3 --no-stream --device cpu",
             ):
@@ -628,7 +666,17 @@ class PipelineTests(unittest.TestCase):
                 patch.object(
                     sys,
                     "argv",
-                    f"src/sample.py --interactive --data-path {tmp} --device cpu --max-new-tokens 3".split(),
+                    ["src/sample.py", "--checkpoint", str(tmp_path), "--device", "cpu"],
+                ),
+                self.assertRaises(SystemExit),
+            ):
+                sample_main()
+
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    f"src/sample.py --interactive --checkpoint {ext_ckpt} --data-path {tmp} --device cpu --max-new-tokens 3".split(),
                 ),
                 patch(
                     "builtins.input",
@@ -908,6 +956,11 @@ class PipelineTests(unittest.TestCase):
         )
         self.assertAlmostEqual(kl_tie, 0.0, places=6)
         self.assertTrue(torch.isfinite(loss_tie))
+        loss_zero, _ = grpo_loss(pol, ref, mask, torch.tensor([0.5, 0.5]), kl_coef=0.0)
+        loss_zero.backward()
+        assert pol.grad is not None
+        self.assertTrue(torch.equal(pol.grad, torch.zeros_like(pol)))
+        pol.grad.zero_()
         loss_pg, _ = grpo_loss(pol, ref, mask, torch.tensor([1.0, 0.0]), kl_coef=0.0)
         loss_pg.backward()
         assert pol.grad is not None
@@ -1173,8 +1226,23 @@ class PipelineTests(unittest.TestCase):
         ).to_dict()
         self.assertEqual(hm_spec["mark"]["type"], "rect")
         self.assertEqual(len(hm_spec["data"]["values"]), 36)
+        self.assertIsNone(
+            format_leaderboard(
+                [
+                    {
+                        "name": "x",
+                        "corpus": "c",
+                        "arch": "modern",
+                        "tokenizer": "bpe-1024",
+                        "val_loss": float("inf"),
+                    }
+                ]
+            )[0]["Val Loss"]
+        )
         with self.assertRaises(ValueError):
             attention_heatmap_chart(attn, pieces, head_idx=5)
+        with self.assertRaises(ValueError):
+            attention_heatmap_chart(attn, pieces, head_idx=0, max_tokens=0)
 
 
 if __name__ == "__main__":
