@@ -140,6 +140,9 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(
                 dec(enc("hello? — <|endoftext|>")), "hello? — <|endoftext|>"
             )
+            with self.assertRaises(ValueError):
+                tokenize_bpe(_DS, 256)
+            self.assertEqual(tokenize_bpe(_DS, 257)[1]["vocab_size"], 257)
 
             # Path traversal in meta.json cannot escape token_dir.
             poisoned = {**meta_bpe, "tokenizer_file": "../../etc/passwd"}

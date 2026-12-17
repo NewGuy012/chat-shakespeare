@@ -1,20 +1,25 @@
 from __future__ import annotations
 
 import csv
+import heapq
+import itertools
 import math
 import shutil
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+import regex
 import tiktoken
 import torch
 from huggingface_hub import hf_hub_download
 from safetensors.torch import save_file
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers
 
 from hyperparameters import (
+    BPE_MIN_VOCAB_SIZE,
     DEFAULT_BPE_VOCAB_SIZE,
     GPT2_VOCAB_SIZE,
     TrainConfig,
@@ -31,6 +36,102 @@ _DATASET_REPO = "Trelis/tiny-shakespeare"
 _DATASET_REVISION = "2225a5674b252d623cfb151ef099d179629c2f49"
 _EOT_TOKEN = "<|endoftext|>"
 _BPE_TOKENIZER_FILE = "tokenizer.json"
+_GPT2_SPLIT_PATTERN = (
+    r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
+)
+_GPT2_SPLIT_RE = regex.compile(_GPT2_SPLIT_PATTERN)
+
+
+@lru_cache(maxsize=1)
+def _byte_to_unicode() -> dict[int, str]:
+    """Return GPT-2 reversible byte-to-Unicode table for byte-level BPE."""
+    bs = [
+        *range(ord("!"), ord("~") + 1),
+        *range(ord("¡"), ord("¬") + 1),
+        *range(ord("®"), ord("ÿ") + 1),
+    ]
+    cs = bs[:]
+    extra = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + extra)
+            extra += 1
+    return {b: chr(c) for b, c in zip(bs, cs, strict=True)}
+
+
+def _train_byte_bpe(items: list[str], vocab_size: int) -> Tokenizer:
+    """Train a byte-level BPE Tokenizer (v1 spec) from training text items."""
+    if vocab_size < BPE_MIN_VOCAB_SIZE:
+        raise ValueError(
+            f"vocab_size must be >= {BPE_MIN_VOCAB_SIZE}, got {vocab_size}"
+        )
+    b2u = _byte_to_unicode()
+    word_freqs: Counter[tuple[str, ...]] = Counter()
+    for text in items:
+        for chunk in text.split(_EOT_TOKEN):
+            for match in _GPT2_SPLIT_RE.finditer(chunk):
+                word_freqs[tuple(b2u[b] for b in match.group(0).encode("utf-8"))] += 1
+
+    words = [list(w) for w in word_freqs]
+    counts = list(word_freqs.values())
+    pair_counts: Counter[tuple[str, str]] = Counter()
+    pair_words: defaultdict[tuple[str, str], set[int]] = defaultdict(set)
+    for w_idx, (word, count) in enumerate(zip(words, counts, strict=True)):
+        for pair in itertools.pairwise(word):
+            pair_counts[pair] += count
+            pair_words[pair].add(w_idx)
+
+    heap: list[tuple[int, tuple[str, str]]] = [
+        (-count, pair) for pair, count in pair_counts.items() if count > 0
+    ]
+    heapq.heapify(heap)
+
+    vocab: dict[str, int] = {_EOT_TOKEN: 0, **{b2u[b]: b + 1 for b in range(256)}}
+    merges: list[tuple[str, str]] = []
+    while len(vocab) < vocab_size and heap:
+        neg_count, best = heapq.heappop(heap)
+        if pair_counts.get(best, 0) != -neg_count or -neg_count <= 0:
+            continue
+        a, b = best
+        merged = a + b
+        vocab[merged] = len(vocab)
+        merges.append(best)
+
+        touched: set[tuple[str, str]] = set()
+        for w_idx in pair_words.pop(best, ()):
+            word = words[w_idx]
+            if best not in itertools.pairwise(word):
+                continue
+            count = counts[w_idx]
+            for pair in itertools.pairwise(word):
+                pair_counts[pair] -= count
+                touched.add(pair)
+            new_word: list[str] = []
+            i = 0
+            while i < len(word):
+                if i + 1 < len(word) and word[i] == a and word[i + 1] == b:
+                    new_word.append(merged)
+                    i += 2
+                else:
+                    new_word.append(word[i])
+                    i += 1
+            words[w_idx] = new_word
+            for pair in itertools.pairwise(new_word):
+                pair_counts[pair] += count
+                pair_words[pair].add(w_idx)
+                touched.add(pair)
+        for pair in touched:
+            if pair_counts[pair] > 0:
+                heapq.heappush(heap, (-pair_counts[pair], pair))
+
+    tok = Tokenizer(models.BPE(vocab=vocab, merges=merges, byte_level=True))
+    tok.pre_tokenizer = pre_tokenizers.Split(
+        Regex(_GPT2_SPLIT_PATTERN), behavior="isolated"
+    )
+    tok.decoder = decoders.ByteLevel()
+    tok.add_special_tokens([_EOT_TOKEN])
+    return tok
 
 
 @lru_cache(maxsize=1)
@@ -162,29 +263,21 @@ def tokenize_bpe(
 ) -> tuple[dict[str, list[int]], dict[str, Any], Tokenizer]:
     """Train a byte-level BPE tokenizer and return (tokenized, meta, tokenizer)."""
     train_items, val_items = _split_texts(ds)
-    tok = Tokenizer(models.BPE())
-    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    tok.decoder = decoders.ByteLevel()
-    trainer = trainers.BpeTrainer(
-        vocab_size=vocab_size,
-        special_tokens=[_EOT_TOKEN],
-        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
-        show_progress=False,
-    )
-    tok.train_from_iterator(train_items, trainer=trainer)
+    tok = _train_byte_bpe(train_items, vocab_size)
+    compiled = tok.compile()
 
-    eot_id = tok.token_to_id(_EOT_TOKEN)
+    eot_id = compiled.token_to_id(_EOT_TOKEN)
     if eot_id is None:
         raise RuntimeError(f"Missing special token {_EOT_TOKEN!r} after BPE training")
 
     def encode_split(items: list[str]) -> list[int]:
         ids: list[int] = []
-        for encoding in tok.encode_batch(items):
+        for encoding in compiled.encode_batch(items):
             ids.extend(encoding.ids)
             ids.append(eot_id)
         return ids
 
-    actual_vocab_size = tok.get_vocab_size()
+    actual_vocab_size = compiled.get_vocab_size()
     train_ids = encode_split(train_items)
     val_ids = encode_split(val_items)
     print(
@@ -307,15 +400,17 @@ def load_tokenizer(
         tok_kind = meta.get("tokenizer")
         if tok_kind == "bpe":
             # Fixed filename prevents untrusted meta.json from traversing outside token_dir.
-            tok = Tokenizer.from_file(str(meta_path.parent / _BPE_TOKENIZER_FILE))
+            compiled = Tokenizer.from_file(
+                str(meta_path.parent / _BPE_TOKENIZER_FILE)
+            ).compile()
 
             def encode_bpe(text: str) -> list[int]:
-                return tok.encode(text).ids
+                return compiled.encode(text).ids
 
             def decode_bpe(ids: list[int]) -> str:
-                return tok.decode(ids, skip_special_tokens=False)
+                return compiled.decode(ids, skip_special_tokens=False)
 
-            return tok.get_vocab_size(), encode_bpe, decode_bpe
+            return compiled.get_vocab_size(), encode_bpe, decode_bpe
 
         if tok_kind == "char":
             chars = meta.get("chars")
@@ -362,8 +457,10 @@ def get_eot_token_id(meta_path: Path | None = None) -> int | None:
         eot_id = meta.get("eot_token_id")
         if is_int(eot_id):
             return eot_id
-        tok = Tokenizer.from_file(str(meta_path.parent / _BPE_TOKENIZER_FILE))
-        return tok.token_to_id(_EOT_TOKEN)
+        compiled = Tokenizer.from_file(
+            str(meta_path.parent / _BPE_TOKENIZER_FILE)
+        ).compile()
+        return compiled.token_to_id(_EOT_TOKEN)
     raise ValueError(f"Unsupported tokenizer {tok_kind!r} in {meta_path}")
 
 

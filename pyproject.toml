@@ -9,10 +9,10 @@ dependencies = [
     "altair>=6.0.0",
     "huggingface-hub>=2.5.0",
     "marimo>=0.26.0",
+    "regex>=2026.12.10",
     "safetensors>=0.8.0",
     "tiktoken>=0.14.0",
-    # tokenizers>=1.0.0 removed trainers.BpeTrainer required by tokenize_bpe().
-    "tokenizers>=0.23.3,<1.0.0",
+    "tokenizers>=1.0.0",
     "torch>=2.15.0",
 ]
 [tool.marimo.runtime]

@@ -1,6 +1,6 @@
 # Chat Shakespeare Architecture and Guide
 
-Chat Shakespeare is a minimal, from-scratch **GPT (Generative Pre-trained Transformer)** in ~4,570 lines of Python across eight modules in [`src/`](../src). It implements the same **Pretraining → SFT → Verifiable-Reward RL** pipeline used by modern LLMs, scaled down to run on a laptop and stay easy to inspect line by line.
+Chat Shakespeare is a minimal, from-scratch **GPT (Generative Pre-trained Transformer)** in ~4,660 lines of Python across eight modules in [`src/`](../src). It implements the same **Pretraining → SFT → Verifiable-Reward RL** pipeline used by modern LLMs, scaled down to run on a laptop and stay easy to inspect line by line.
 
 ## Contents
 
@@ -241,7 +241,7 @@ Launch the studio with `uv run marimo edit main.py` (changing `TrainConfig` auto
 | Order | File | Lines | Responsibility |
 | :---: | :--- | ---: | :--- |
 | 1 | [`src/hyperparameters.py`](../src/hyperparameters.py) | 735 | Constants, device presets, validation, atomic JSON I/O, `corpus_id` hashing, config fingerprinting |
-| 2 | [`src/tokenizer.py`](../src/tokenizer.py) | 400 | Tiny Shakespeare & `--text-file` loading, BPE / char / GPT-2 tokenizers, BPB, `safetensors` cache |
+| 2 | [`src/tokenizer.py`](../src/tokenizer.py) | 497 | Tiny Shakespeare & `--text-file` loading, BPE / char / GPT-2 tokenizers, BPB, `safetensors` cache |
 | 3 | [`src/model.py`](../src/model.py) | 752 | `modern` & `gpt2` blocks, `KVCache`, streaming/top-p/greedy sampling, `inspect`, `from_pretrained` |
 | 4 | [`src/train.py`](../src/train.py) | 724 | `TokenBatcher`, cosine LR, `Accelerate` loop, BPB & history logging, leaderboard, pretrain CLI |
 | 5 | [`src/sft.py`](../src/sft.py) | 669 | Stage 2 dialogue-turn SFT, `-1` target masking, clean-stop metrics, CLI |
@@ -249,7 +249,7 @@ Launch the studio with `uv run marimo edit main.py` (changing `TrainConfig` auto
 | 7 | [`src/sample.py`](../src/sample.py) | 375 | Checkpoint resolution, UTF-8 streaming, interactive REPL, `--list`, sampling CLI |
 | 8 | [`src/visualize.py`](../src/visualize.py) | 317 | Altair loss/RL curves, next-token bars, attention heatmaps, leaderboard formatting, token chips |
 | 9 | [`main.py`](../main.py) | 531 | Reactive marimo studio connecting training, leaderboard, playground, and X-Ray |
-| 10 | [`tests/test_pipeline.py`](../tests/test_pipeline.py) | 1,249 | Unit & E2E tests covering tokenizers, pretraining, SFT, RL, streaming, X-Ray, charts, CLI, and MPS |
+| 10 | [`tests/test_pipeline.py`](../tests/test_pipeline.py) | 1,252 | Unit & E2E tests covering tokenizers, pretraining, SFT, RL, streaming, X-Ray, charts, CLI, and MPS |
 
 ### Hyperparameter Cheat Sheet
 
