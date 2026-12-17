@@ -103,6 +103,18 @@ def validate_choice(name: str, val: str, allowed: tuple[str, ...]) -> None:
         )
 
 
+def resolve_runtime(device: str | None, mixed_precision: str | None) -> tuple[str, str]:
+    resolved_dev = _detect_device() if device is None else device
+    validate_choice("device", resolved_dev, VALID_DEVICES)
+    resolved_mp = (
+        str(_device_preset(resolved_dev).get("mixed_precision", "no"))
+        if mixed_precision is None
+        else mixed_precision
+    )
+    validate_runtime(resolved_dev, resolved_mp)
+    return resolved_dev, resolved_mp
+
+
 def validate_runtime(device: str, mixed_precision: str) -> None:
     validate_choice("device", device, VALID_DEVICES)
     validate_choice("mixed_precision", mixed_precision, VALID_PRECISIONS)
@@ -626,9 +638,7 @@ class TrainConfig:
         }
 
     def to_dict(self) -> dict[str, Any]:
-        out = {
-            k: v for k, v in asdict(self).items() if k not in {"data_path", "text_file"}
-        }
+        out = {k: v for k, v in asdict(self).items() if k not in _UNTRUSTED_PATH_FIELDS}
         if out.get("corpus_id") is None:
             out.pop("corpus_id", None)
         if out["init_from"] != "scratch" and out["init_from"] not in PRETRAINED_CONFIGS:

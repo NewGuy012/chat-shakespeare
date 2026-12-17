@@ -223,6 +223,14 @@ def _print_leaderboard(data_path: Path) -> None:
         )
 
 
+def _fmt_sample_cfg(cfg: SampleConfig) -> str:
+    return (
+        f"temp={cfg.temperature}, top_k={cfg.top_k}, top_p={cfg.top_p}, "
+        f"max_new_tokens={cfg.max_new_tokens}, seed={cfg.seed}, "
+        f"stop_on_eot={cfg.stop_on_eot}"
+    )
+
+
 def _run_interactive(
     run_cfg: TrainConfig,
     sample_cfg: SampleConfig,
@@ -253,9 +261,7 @@ def _run_interactive(
             print(
                 "Commands: /temp <val>, /topk <int|0>, /topp <val|0>, "
                 "/tokens <int>, /seed <int|none>, /eot <on|off>, /quit\n"
-                f"Current: temp={sample_cfg.temperature}, top_k={sample_cfg.top_k}, "
-                f"top_p={sample_cfg.top_p}, max_new_tokens={sample_cfg.max_new_tokens}, "
-                f"seed={sample_cfg.seed}, stop_on_eot={sample_cfg.stop_on_eot}"
+                f"Current: {_fmt_sample_cfg(sample_cfg)}"
             )
             continue
         if cmd.startswith("/"):
@@ -291,11 +297,7 @@ def _run_interactive(
                 else:
                     print(f"Unknown command: {parts[0]} (try /help)")
                     continue
-                print(
-                    f"Updated: temp={sample_cfg.temperature}, top_k={sample_cfg.top_k}, "
-                    f"top_p={sample_cfg.top_p}, max_new_tokens={sample_cfg.max_new_tokens}, "
-                    f"seed={sample_cfg.seed}, stop_on_eot={sample_cfg.stop_on_eot}"
-                )
+                print(f"Updated: {_fmt_sample_cfg(sample_cfg)}")
             except ValueError as exc:
                 print(f"Invalid value: {exc}")
             continue

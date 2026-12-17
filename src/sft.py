@@ -24,11 +24,11 @@ from hyperparameters import (
     file_sha256,
     hash_payload,
     read_json,
+    resolve_runtime,
     slug_part,
     validate_float,
     validate_int_bounds,
     validate_optim_params,
-    validate_runtime,
     validate_seed,
 )
 from model import GPT
@@ -84,15 +84,11 @@ class SFTConfig:
             if not self.data_file.is_file():
                 raise FileNotFoundError(f"SFT data file not found: {self.data_file}")
 
-        preset = TrainConfig.auto(device=self.device, data_path=self.data_path)
-        if self.device is None:
-            self.device = preset.device
-        if self.mixed_precision is None:
-            self.mixed_precision = preset.mixed_precision
+        self.device, self.mixed_precision = resolve_runtime(
+            self.device, self.mixed_precision
+        )
         if self.lr_decay_iters is None:
             self.lr_decay_iters = self.max_iters
-
-        validate_runtime(self.device, self.mixed_precision)
         validate_int_bounds(
             self,
             (
@@ -146,7 +142,7 @@ class SFTConfig:
 
     @property
     def checkpoint_dir(self) -> Path:
-        parent_slug = slug_part(Path(self.init_from).name)[:32]
+        parent_slug = slug_part(Path(self.init_from).name, 32)
         return (
             self.data_path
             / "checkpoints"
@@ -292,7 +288,9 @@ def _estimate_sft_loss(
     with eval_mode(model):
         for split_name, examples in splits.items():
             eval_gen = (
-                torch.Generator().manual_seed(sft_cfg.seed)
+                torch.Generator().manual_seed(
+                    sft_cfg.seed + accelerator.process_index * 1000
+                )
                 if sft_cfg.seed is not None
                 else None
             )
@@ -474,7 +472,13 @@ def train_sft(
     if sft_cfg.data_file is not None:
         raw_splits = load_jsonl_pairs(sft_cfg.data_file)
     else:
-        raw_splits = extract_dialogue_pairs(download(train_view))
+        if accelerator.is_main_process:
+            raw_ds = download(train_view)
+            accelerator.wait_for_everyone()
+        else:
+            accelerator.wait_for_everyone()
+            raw_ds = download(train_view)
+        raw_splits = extract_dialogue_pairs(raw_ds)
 
     encoded_splits = {
         split: encode_sft_pairs(pairs, encode, eot_id, model.config.block_size)

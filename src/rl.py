@@ -21,11 +21,11 @@ from hyperparameters import (
     TrainConfig,
     hash_payload,
     read_json,
+    resolve_runtime,
     slug_part,
     validate_float,
     validate_int_bounds,
     validate_optim_params,
-    validate_runtime,
     validate_sampling_params,
     validate_seed,
 )
@@ -67,13 +67,9 @@ class RLConfig:
 
     def __post_init__(self) -> None:
         self.data_path = Path(self.data_path)
-        preset = TrainConfig.auto(device=self.device, data_path=self.data_path)
-        if self.device is None:
-            self.device = preset.device
-        if self.mixed_precision is None:
-            self.mixed_precision = preset.mixed_precision
-
-        validate_runtime(self.device, self.mixed_precision)
+        self.device, self.mixed_precision = resolve_runtime(
+            self.device, self.mixed_precision
+        )
         validate_int_bounds(
             self,
             (
@@ -112,7 +108,7 @@ class RLConfig:
 
     @property
     def checkpoint_dir(self) -> Path:
-        parent_slug = slug_part(Path(self.init_from).name)[:32]
+        parent_slug = slug_part(Path(self.init_from).name, 32)
         return (
             self.data_path
             / "checkpoints"
@@ -366,12 +362,16 @@ def train_rl(
     if rl_cfg.seed is not None:
         set_seed(rl_cfg.seed)
 
-    dialogue = extract_dialogue_pairs(download(train_view))
+    if accelerator.is_main_process:
+        raw_ds = download(train_view)
+        accelerator.wait_for_everyone()
+    else:
+        accelerator.wait_for_everyone()
+        raw_ds = download(train_view)
+    dialogue = extract_dialogue_pairs(raw_ds)
     prompt_limit = max(1, model.config.block_size - rl_cfg.max_new_tokens)
     train_prompts = [
-        ids
-        for p, _ in dialogue["train"]
-        if (ids := encode(p)[-prompt_limit:]) and len(ids) > 0
+        ids for p, _ in dialogue["train"] if (ids := encode(p)[-prompt_limit:])
     ]
     eval_cues = [p for p, _ in dialogue["val"][: rl_cfg.eval_prompts]]
     if not train_prompts:
@@ -403,6 +403,7 @@ def train_rl(
 
     metrics: dict[str, float] = {}
     history: list[dict[str, float | int]] = []
+    norm_tensor: torch.Tensor | None = None
     sync_device(accelerator.device)
     t_log = time.perf_counter()
 
@@ -465,15 +466,16 @@ def train_rl(
             )
 
         accelerator.backward(loss)
-        norm = 0.0
         if rl_cfg.grad_clip > 0:
-            norm_t = accelerator.clip_grad_norm_(model.parameters(), rl_cfg.grad_clip)
-            norm = float(norm_t.item())
+            norm_tensor = accelerator.clip_grad_norm_(
+                model.parameters(), rl_cfg.grad_clip
+            )
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
 
         if iter_num % rl_cfg.log_iters == 0 or iter_num == rl_cfg.max_iters - 1:
             sync_device(accelerator.device)
+            norm = float(norm_tensor.item()) if norm_tensor is not None else 0.0
             if accelerator.is_main_process and eval_cues:
                 metrics = evaluate_couplet_metrics(
                     unwrapped,

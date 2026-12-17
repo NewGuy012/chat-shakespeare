@@ -126,14 +126,7 @@ def _(ckpt_picker, config, runs_by_path):
         num = as_float(val)
         return format(num, fmt) if num is not None else "—"
 
-    tok_label = str(
-        run.get("tokenizer")
-        or (
-            f"bpe-{active_cfg.bpe_vocab_size}"
-            if active_cfg.tokenizer == "bpe"
-            else active_cfg.tokenizer
-        )
-    )
+    tok_label = str(run.get("tokenizer") or active_cfg.token_dir.name)
 
     if stage == "rl":
         _stat_mid_a = mo.stat(
@@ -392,7 +385,7 @@ def _(
         _results = sample(active_cfg, sample_cfg, model=model, quiet=True)
         _gen_output = _results[0] if _results else ""
         _elapsed = max(time.perf_counter() - _t0, 1e-9)
-    except (FileNotFoundError, OSError, ValueError) as exc:
+    except (OSError, TypeError, ValueError) as exc:
         _gen_error = str(exc)
 
     gen_result = {
@@ -407,7 +400,6 @@ def _(
 @app.cell
 def _(
     active_cfg,
-    config,
     model,
     prompt_box,
     temp_slider,
@@ -416,7 +408,7 @@ def _(
 ):
     _raw_prompt = prompt_box.value or "\n"
     _xray_meta = resolve_meta_path(
-        active_cfg, data_path=config.data_path, vocab_size=model.config.vocab_size
+        active_cfg, data_path=active_cfg.data_path, vocab_size=model.config.vocab_size
     )
     _top_k_xray, _top_p_xray = sampling_limits(topk_slider, topp_slider)
 
@@ -450,7 +442,7 @@ def _(
             )
         _top_tokens = _inspected["top_tokens"]
         _attentions = _inspected["attentions"]
-    except (FileNotFoundError, OSError, ValueError) as exc:
+    except (OSError, TypeError, ValueError) as exc:
         _xray_error = str(exc)
 
     xray_result = {

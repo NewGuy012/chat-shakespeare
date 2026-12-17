@@ -607,11 +607,7 @@ def list_checkpoints(data_path: Path) -> list[dict[str, Any]]:
                 "stage": stage,
                 "corpus": cfg.corpus_id or "tiny-shakespeare",
                 "arch": cfg.arch,
-                "tokenizer": (
-                    f"bpe-{cfg.bpe_vocab_size}"
-                    if cfg.tokenizer == "bpe"
-                    else cfg.tokenizer
-                ),
+                "tokenizer": cfg.token_dir.name,
                 "params_m": (resolved_params / 1e6)
                 if resolved_params is not None
                 else None,
