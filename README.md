@@ -3,7 +3,7 @@
 </h1>
 
 <p align="center">
-  A small GPT language model built from scratch in PyTorch. Train it on Shakespeare and generate new plays in a <a href="https://marimo.io">marimo</a> notebook or from your terminal.
+  A minimal GPT language model built from scratch in PyTorch. Train on Shakespeare and generate plays in a <a href="https://marimo.io">marimo</a> studio or the terminal.
 </p>
 
 <p align="center">
@@ -16,21 +16,19 @@
   <a href="https://molab.marimo.io/github/NewGuy012/chat-shakespeare/blob/master/main.py"><img src="https://marimo.io/molab-shield.svg" alt="Open in molab" /></a>
 </p>
 
-- **Notebook or terminal**: Run [`main.py`](main.py) as an interactive marimo studio (checkpoint leaderboard, loss/reward curves, and token/attention X-Ray), or use the CLI scripts in [`src/`](src).
-- **Works on your hardware**: Automatically picks a good model size and speed settings for your CPU, Mac (Apple Silicon), or NVIDIA GPU.
-- **Full 3-stage pipeline**: Pretrain from scratch (or on `--text-file`), fine-tune dialogue turns with **SFT** ([`src/sft.py`](src/sft.py)), and polish rhyming couplets with **mini-GRPO RL** ([`src/rl.py`](src/rl.py)).
+- **Studio or CLI**: Run [`main.py`](main.py) for an interactive marimo UI (leaderboard, training curves, sampling, and token/attention X-Ray) or use the scripts in [`src/`](src).
+- **Hardware-aware**: Auto-tunes model size, batching, and precision for CPU, Apple Silicon (`mps`), or NVIDIA GPUs (`cuda`).
+- **Full 3-stage LLM pipeline**: Pretrain from scratch (or `--text-file`), fine-tune dialogue turns with **SFT** ([`src/sft.py`](src/sft.py)), and polish rhyming couplets with **mini-GRPO RL** ([`src/rl.py`](src/rl.py)).
 
-> **New to LLMs?** Read **[`docs/concepts.md`](docs/concepts.md)** for a plain-English guide to how GPT works (tokens, attention, pretraining, SFT, RL, and text generation), 8 hands-on experiments, and how modern frontier LLMs build on these basics.
+> **How it works:** Read **[`docs/architecture.md`](docs/architecture.md)** for a concise guide to the architecture, tokenization, training/SFT/RL stages, 8 hands-on experiments, and code map.
 
-| Interactive marimo notebook ([`main.py`](main.py)) | Terminal training & text generation on Mac (Apple Silicon) |
+| Interactive marimo studio ([`main.py`](main.py)) | Terminal training & sampling |
 | :---: | :---: |
-| <img src="docs/marimo-notebook.png" alt="marimo notebook training and sample output" width="400" /> | <img src="docs/cli-sample.png" alt="CLI training and sample output" width="400" /> |
+| <img src="docs/marimo-notebook.png" alt="marimo studio UI" width="400" /> | <img src="docs/cli-sample.png" alt="CLI training and sample output" width="400" /> |
 
 ## Quickstart
 
-Requires Python `>=3.14` and [`uv`](https://docs.astral.sh/uv/) (which sets up the environment and packages for you).
-
-### 1. Install
+Requires Python `>=3.14` and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
 git clone https://github.com/NewGuy012/chat-shakespeare.git
@@ -38,87 +36,72 @@ cd chat-shakespeare
 uv sync
 ```
 
-### 2. Run the Interactive Studio (Recommended)
+### Interactive Studio (Recommended)
 
 ```bash
 uv run marimo edit main.py
-# Or launch directly as an interactive web app:
+# Or run as a read-only app:
 uv run marimo run main.py
 ```
 
-This opens a reactive studio that downloads Shakespeare, prepares the text, trains your model, and lets you switch checkpoints from the leaderboard, inspect train/val loss curves, tweak generation controls (`temperature`, `top_k`, `top_p`, `seed`), and open the **X-Ray** tab to view token chips, live next-token probabilities, and attention heatmaps—saved progress is reused automatically. Or view/open [`main.py` in marimo molab](https://molab.marimo.io/github/NewGuy012/chat-shakespeare/blob/master/main.py).
+Opens the reactive studio with automatic dataset/checkpoint caching (also available on [marimo molab](https://molab.marimo.io/github/NewGuy012/chat-shakespeare/blob/master/main.py)).
 
-### 3. Or Train & Generate in the Terminal
+### Terminal Pipeline
 
 ```bash
-# Train with automatic settings for your machine
+# Stage 1: Pretrain with hardware-aware defaults
 uv run python src/train.py
 
-# Stream generated Shakespeare from the trained model
-uv run python src/sample.py --prompt $'ROMEO:\n'
+# Stage 2 (optional): Single-turn dialogue SFT & clean <|endoftext|> stopping
+uv run python src/sft.py --max-iters 150
 
-# Or start an interactive prompt REPL, or rank saved checkpoints
+# Stage 3 (optional): 2-line rhyming couplet RL via mini-GRPO (try --kl-coef 0.0 for reward hacking)
+uv run python src/rl.py --max-iters 60
+
+# Generate text, launch an interactive prompt REPL, or rank checkpoints
+uv run python src/sample.py --prompt $'ROMEO:\n'
 uv run python src/sample.py --interactive
 uv run python src/sample.py --list
 ```
 
-Want to run Stage 2 (**SFT** for single-turn dialogue), Stage 3 (**RL / mini-GRPO** for 2-line rhyming couplets), train on your own text file, or fine-tune pretrained GPT-2?
+<details>
+<summary>More CLI options, custom corpora, multi-GPU, tests, and CUDA tips</summary>
 
 ```bash
-# Stage 2: Teach single-turn dialogue & clean <|endoftext|> stopping (zero extra data)
-uv run python src/sft.py --max-iters 150
-
-# Stage 3: Optimize 2-line rhyming couplets via verifiable-reward GRPO (try --kl-coef 0.0 to see reward hacking!)
-uv run python src/rl.py --max-iters 60
-
-# Bring your own text file, or fine-tune pretrained GPT-2
+# Custom corpus, pretrained GPT-2 fine-tuning, classic GPT-2 arch, or early stopping
 uv run python src/train.py --text-file path/to/corpus.txt
 uv run python src/train.py --init-from gpt2 --lr 3e-4
-```
-
-<details>
-<summary>More options: sampling controls, multiple GPUs, tests, and cloud GPU tips</summary>
-
-```bash
-# Use the classic GPT-2 design, or stop early if training stops improving
 uv run python src/train.py --arch gpt2 --early-stopping 3
 
-# Greedy decoding (temperature=0), nucleus sampling (top-p), or reproducible seed
+# Sampling modes: greedy, nucleus + seed + stop-on-EOT
 uv run python src/sample.py --prompt $'HAMLET:\n' --temperature 0
 uv run python src/sample.py --prompt $'ROMEO:\n' --top-p 0.9 --seed 42 --stop-on-eot
 
-# Run on multiple GPUs, or force CPU mode
+# Multi-GPU or forced CPU via Accelerate
 uv run accelerate launch --multi_gpu --mixed_precision bf16 src/train.py
 uv run accelerate launch --cpu src/train.py
 
-# See all command-line options
-uv run python src/train.py --help
-uv run python src/sft.py --help
-uv run python src/rl.py --help
-uv run python src/sample.py --help
-
-# Run tests
+# Inspect all flags or run the test suite
+uv run python src/train.py --help   # also sft.py, rl.py, sample.py
 uv run python -m unittest discover -s tests
 ```
 
-- **Cloud GPU tips:** The first GPU run takes a little longer while PyTorch optimizes code for your graphics card—pass `--no-compile` to skip this for quick tests, or keep your cache folder on persistent storage so restarts stay fast. Linux installs PyTorch for CUDA 13 by default; if a cloud GPU uses CUDA 12, configure a CUDA 12 PyTorch source in [`pyproject.toml`](pyproject.toml).
+- **Cloud GPU note:** First CUDA runs take extra time compiling kernels (`--no-compile` skips this for quick checks). Linux uses CUDA 13 wheels by default; adjust [`pyproject.toml`](pyproject.toml) if your host requires CUDA 12.
 
 </details>
 
-## Default Settings by Hardware & Project Files
+## Hardware Defaults & Project Layout
 
-The code automatically scales the model to fit your device (and adjusts batch size for NVIDIA GPU memory):
-
-| Hardware | Model Size | Context Length | Precision |
+| Hardware | Model Size | Context | Precision |
 | :--- | :--- | ---: | :--- |
-| CPU | ~0.92M params (`4` layers) | 128 tokens | Standard (`fp32`) |
-| Apple Silicon Mac | ~11.02M params (`6` layers) | 256 tokens | Fast 16-bit (`bf16`) |
-| NVIDIA GPU | ~11.02M params (`6` layers) | 256 tokens | Fast 16-bit (`bf16` / `fp16`) |
+| CPU | ~0.92M params (`4` layers) | 128 | `fp32` |
+| Apple Silicon (`mps`) | ~11.02M params (`6` layers) | 256 | `bf16` (macOS 14+) |
+| NVIDIA GPU (`cuda`) | ~11.02M params (`6` layers) | 256 | `bf16` / `fp16` |
 
-- [`main.py`](main.py) — Interactive marimo studio (configure, train, leaderboard, playground, and X-Ray)
-- [`src/`](src) — Core Python code for tokenizing, model building, pretraining, SFT, RL, sampling CLI, and charts
-- [`docs/concepts.md`](docs/concepts.md) — Beginner's guide, 8 hands-on experiments, full [hardware preset details](docs/concepts.md#44-hardware-tricks-presets-mixed-precision-accumulation-and-accelerate), and [code reading map](docs/concepts.md#code-reading-map)
-- `data/` — Downloaded text, tokens, and saved models (created automatically on first run)
+- [`main.py`](main.py) — Interactive marimo studio
+- [`src/`](src) — Tokenization, GPT model, pretraining, SFT, RL, sampling CLI, and Altair charts
+- [`docs/architecture.md`](docs/architecture.md) — Architecture guide, [hardware preset details](docs/architecture.md#hardware-presets), 8 experiments, and [code reading map](docs/architecture.md#code-reading-map)
+- `data/` — Cached downloads, tokenized splits, and checkpoints (created on first run)
 
 ---
 
