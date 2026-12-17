@@ -7,6 +7,8 @@ from typing import Any
 import altair as alt
 import torch
 
+from hyperparameters import as_float, is_int
+
 _CHIP_PALETTE = (
     ("rgba(59, 130, 246, 0.16)", "rgba(59, 130, 246, 0.45)"),
     ("rgba(16, 185, 129, 0.16)", "rgba(16, 185, 129, 0.45)"),
@@ -18,9 +20,8 @@ _CHIP_PALETTE = (
 
 
 def _opt_round(val: object, ndigits: int) -> float | None:
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return round(float(val), ndigits)
-    return None
+    num = as_float(val)
+    return round(num, ndigits) if num is not None else None
 
 
 def _compact_token_label(piece: str) -> str:
@@ -258,6 +259,8 @@ def attention_heatmap_chart(
     max_tokens: int = 32,
 ) -> alt.Chart:
     """Build an Altair causal attention heatmap for one head over recent tokens."""
+    if not is_int(max_tokens) or max_tokens < 1:
+        raise ValueError(f"max_tokens must be >= 1, got {max_tokens!r}")
     if attn_weights.ndim != 3 or attn_weights.size(1) != attn_weights.size(2):
         raise ValueError(
             f"Expected attention weights of shape (n_head, T, T), got {tuple(attn_weights.shape)}"

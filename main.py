@@ -113,6 +113,7 @@ def _(ckpt_picker, config, runs_by_path):
     loaded_cfg, model = load_checkpoint(selected_ckpt, device=config.device)
     active_cfg = replace(
         loaded_cfg,
+        data_path=config.data_path,
         device=config.device,
         mixed_precision=config.mixed_precision,
     )

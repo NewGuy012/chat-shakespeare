@@ -22,7 +22,9 @@ from hyperparameters import (
     is_int,
     pad_vocab_size,
     validate_choice,
+    validate_float,
     validate_int_bounds,
+    validate_sampling_params,
 )
 
 _CONV1D_WEIGHTS = (
@@ -49,8 +51,9 @@ class GPTConfig:
         validate_int_bounds(
             self, ((1, ("block_size", "vocab_size", "n_layer", "n_head", "n_embd")),)
         )
-        if not 0.0 <= self.dropout < 1.0:
-            raise ValueError(f"dropout must be in [0, 1), got {self.dropout}")
+        validate_float(
+            "dropout", self.dropout, min_val=0.0, max_val=1.0, max_inclusive=False
+        )
         if self.n_embd % self.n_head != 0:
             raise ValueError(
                 f"n_embd ({self.n_embd}) must be divisible by n_head ({self.n_head})"
@@ -304,14 +307,9 @@ def _validate_sampling_args(
 ) -> None:
     if idx.ndim != 2 or idx.size(1) == 0:
         raise ValueError("idx must be a non-empty 2D tensor of shape (batch, seq_len)")
-    if max_new_tokens < 0:
-        raise ValueError(f"max_new_tokens must be >= 0, got {max_new_tokens}")
-    if isinstance(temperature, bool) or temperature < 0:
-        raise ValueError(f"temperature must be >= 0, got {temperature}")
-    if top_k is not None and (not is_int(top_k) or top_k < 1):
-        raise ValueError(f"top_k must be >= 1, got {top_k}")
-    if top_p is not None and (isinstance(top_p, bool) or not 0.0 < float(top_p) <= 1.0):
-        raise ValueError(f"top_p must be in (0, 1], got {top_p}")
+    if not is_int(max_new_tokens) or max_new_tokens < 0:
+        raise ValueError(f"max_new_tokens must be >= 0, got {max_new_tokens!r}")
+    validate_sampling_params(temperature=temperature, top_k=top_k, top_p=top_p)
     if valid_vocab_size is not None and (
         not is_int(valid_vocab_size) or valid_vocab_size < 1
     ):

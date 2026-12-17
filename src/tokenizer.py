@@ -23,6 +23,7 @@ from hyperparameters import (
     read_json,
     read_json_dict,
     read_safetensors_keys,
+    validate_float,
     write_json_atomic,
 )
 
@@ -45,8 +46,14 @@ def load_text_file(
     path: Path, val_fraction: float = 0.1
 ) -> dict[str, dict[str, list[str]]]:
     """Load a UTF-8 text file and split into train/test splits near a newline."""
-    if not 0.0 < val_fraction < 1.0:
-        raise ValueError(f"val_fraction must be in (0, 1), got {val_fraction}")
+    validate_float(
+        "val_fraction",
+        val_fraction,
+        min_val=0.0,
+        max_val=1.0,
+        min_inclusive=False,
+        max_inclusive=False,
+    )
     text = Path(path).read_text(encoding="utf-8")
     if not text.strip():
         raise ValueError(f"Text file is empty: {path}")

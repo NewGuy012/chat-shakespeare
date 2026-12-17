@@ -20,11 +20,13 @@ from hyperparameters import (
     VALID_DEVICES,
     TrainConfig,
     hash_payload,
-    is_int,
     read_json,
     slug_part,
+    validate_float,
     validate_int_bounds,
+    validate_optim_params,
     validate_runtime,
+    validate_sampling_params,
     validate_seed,
 )
 from model import GPT
@@ -80,15 +82,14 @@ class RLConfig:
                 (0, ("eval_prompts",)),
             ),
         )
-        if self.top_k is not None and (not is_int(self.top_k) or self.top_k < 1):
-            raise ValueError(f"top_k must be None or >= 1, got {self.top_k!r}")
+        validate_sampling_params(
+            temperature=self.temperature, top_k=self.top_k, allow_zero_temp=False
+        )
         validate_seed(self.seed)
-        if isinstance(self.temperature, bool) or self.temperature <= 0:
-            raise ValueError(f"temperature must be > 0, got {self.temperature}")
-        if self.learning_rate <= 0:
-            raise ValueError(f"learning_rate must be > 0, got {self.learning_rate}")
-        if self.kl_coef < 0 or self.grad_clip < 0:
-            raise ValueError("kl_coef and grad_clip must be >= 0")
+        validate_optim_params(
+            learning_rate=self.learning_rate, grad_clip=self.grad_clip
+        )
+        validate_float("kl_coef", self.kl_coef, min_val=0.0)
 
     def fingerprint(self) -> str:
         parent_cfg = read_json(Path(self.init_from) / "config.json") or {}

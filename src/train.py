@@ -289,7 +289,15 @@ def initialize_model(config: TrainConfig) -> tuple[GPT, torch.optim.Optimizer]:
             ckpt_dir = Path(config.init_from)
             if not ckpt_dir.is_dir():
                 raise ValueError(f"Unknown init_from value {config.init_from!r}")
-            _, model = load_checkpoint(ckpt_dir, dropout=config.dropout)
+            ckpt_cfg, model = load_checkpoint(ckpt_dir, dropout=config.dropout)
+            if ckpt_cfg.tokenizer != config.tokenizer or (
+                config.tokenizer == "bpe"
+                and ckpt_cfg.bpe_vocab_size != config.bpe_vocab_size
+            ):
+                raise ValueError(
+                    f"Tokenizer mismatch: checkpoint {ckpt_dir.name} uses "
+                    f"{ckpt_cfg.token_dir.name!r}, but config specifies {config.token_dir.name!r}"
+                )
         if config.block_size < model.config.block_size:
             model.crop_block_size(config.block_size)
         _sync_config_from_model(config, model)
@@ -333,10 +341,9 @@ def train(
     if config.seed is not None:
         set_seed(config.seed)
 
+    model, optimizer = initialize_model(config)
     train_source = _build_batcher(config, accelerator, "train")
     val_source = _build_batcher(config, accelerator, "val")
-
-    model, optimizer = initialize_model(config)
     accelerator.print(
         f"\nTraining on {accelerator.device} "
         f"(arch={model.config.arch}, mixed_precision={accelerator.mixed_precision}, "

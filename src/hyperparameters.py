@@ -120,6 +120,61 @@ def validate_int_bounds(
                 raise ValueError(f"{name} must be an integer >= {min_val}, got {val!r}")
 
 
+def validate_float(
+    name: str,
+    val: object,
+    *,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    min_inclusive: bool = True,
+    max_inclusive: bool = True,
+) -> float:
+    num = as_float(val)
+    if num is None:
+        raise ValueError(f"{name} must be a finite number, got {val!r}")
+    if min_val is not None and (num < min_val if min_inclusive else num <= min_val):
+        op = ">=" if min_inclusive else ">"
+        raise ValueError(f"{name} must be {op} {min_val}, got {val!r}")
+    if max_val is not None and (num > max_val if max_inclusive else num >= max_val):
+        op = "<=" if max_inclusive else "<"
+        raise ValueError(f"{name} must be {op} {max_val}, got {val!r}")
+    return num
+
+
+def validate_optim_params(
+    *,
+    learning_rate: object,
+    min_lr: object | None = None,
+    weight_decay: object = 0.0,
+    grad_clip: object = 0.0,
+    dropout: object = 0.0,
+) -> None:
+    lr = validate_float(
+        "learning_rate", learning_rate, min_val=0.0, min_inclusive=False
+    )
+    if min_lr is not None:
+        validate_float("min_lr", min_lr, min_val=0.0, max_val=lr)
+    validate_float("weight_decay", weight_decay, min_val=0.0)
+    validate_float("grad_clip", grad_clip, min_val=0.0)
+    validate_float("dropout", dropout, min_val=0.0, max_val=1.0, max_inclusive=False)
+
+
+def validate_sampling_params(
+    *,
+    temperature: object,
+    top_k: object = None,
+    top_p: object = None,
+    allow_zero_temp: bool = True,
+) -> None:
+    validate_float(
+        "temperature", temperature, min_val=0.0, min_inclusive=allow_zero_temp
+    )
+    if top_k is not None and (not is_int(top_k) or top_k < 1):
+        raise ValueError(f"top_k must be None or >= 1, got {top_k!r}")
+    if top_p is not None:
+        validate_float("top_p", top_p, min_val=0.0, max_val=1.0, min_inclusive=False)
+
+
 def validate_seed(seed: int | None) -> None:
     if seed is not None and not is_int(seed):
         raise ValueError(f"seed must be an integer or None, got {seed!r}")
@@ -253,8 +308,11 @@ def _canonical_init_from(init_from: str) -> str:
     return str(path.resolve()) if path.exists() else init_from
 
 
-def slug_part(value: str) -> str:
-    return re.sub(r"[^a-zA-Z0-9._-]+", "-", value).strip("-") or "ckpt"
+def slug_part(value: str, max_len: int | None = None) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", value).strip("-")
+    if max_len is not None:
+        slug = slug[:max_len].strip("-")
+    return slug or "ckpt"
 
 
 def file_sha256(path: Path) -> str:
@@ -379,7 +437,7 @@ class TrainConfig:
                 raise FileNotFoundError(f"Text file not found: {self.text_file}")
             if self.corpus_id is None:
                 self.corpus_id = (
-                    f"{slug_part(self.text_file.stem)}-"
+                    f"{slug_part(self.text_file.stem, 32)}-"
                     f"{file_sha256(self.text_file)[:12]}"
                 )
         if self.corpus_id is not None:
@@ -436,19 +494,19 @@ class TrainConfig:
                 f"bpe_vocab_size must be >= {BPE_MIN_VOCAB_SIZE} "
                 f"(256 byte tokens + <|endoftext|>), got {self.bpe_vocab_size}"
             )
-        if not 0.0 <= self.dropout < 1.0:
-            raise ValueError(f"dropout must be in [0, 1), got {self.dropout}")
-        if self.weight_decay < 0 or self.grad_clip < 0:
-            raise ValueError("weight_decay and grad_clip must be >= 0")
-        if self.learning_rate <= 0 or not 0.0 <= self.min_lr <= self.learning_rate:
-            raise ValueError(
-                f"Expected 0 <= min_lr <= learning_rate and learning_rate > 0, "
-                f"got min_lr={self.min_lr}, learning_rate={self.learning_rate}"
-            )
-        if not (0.0 <= self.beta1 < 1.0 and 0.0 <= self.beta2 < 1.0):
-            raise ValueError(
-                f"beta1 and beta2 must be in [0, 1), got {self.beta1}, {self.beta2}"
-            )
+        validate_optim_params(
+            learning_rate=self.learning_rate,
+            min_lr=self.min_lr,
+            weight_decay=self.weight_decay,
+            grad_clip=self.grad_clip,
+            dropout=self.dropout,
+        )
+        validate_float(
+            "beta1", self.beta1, min_val=0.0, max_val=1.0, max_inclusive=False
+        )
+        validate_float(
+            "beta2", self.beta2, min_val=0.0, max_val=1.0, max_inclusive=False
+        )
 
     @property
     def token_dir(self) -> Path:
@@ -538,10 +596,13 @@ class TrainConfig:
         elif self.init_from in PRETRAINED_CONFIGS:
             prefix = f"{corpus_prefix}{self.init_from}-{tok_label}"
         else:
-            init_name = slug_part(Path(self.init_from).name)
-            if not init_name.startswith(corpus_prefix):
-                init_name = f"{corpus_prefix}{init_name}"
-            prefix = f"{init_name}-{tok_label}"
+            raw_init = slug_part(Path(self.init_from).name)
+            tail = (
+                raw_init.removeprefix(corpus_prefix)
+                if corpus_prefix and raw_init.startswith(corpus_prefix)
+                else raw_init
+            )
+            prefix = f"{corpus_prefix}{slug_part(tail, 32)}-{tok_label}"
         return f"{prefix}-b{block_size}-{self.fingerprint()[:12]}"
 
     @property

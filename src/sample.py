@@ -13,13 +13,18 @@ from hyperparameters import (
     TrainConfig,
     autocast_context,
     eval_mode,
-    is_int,
     validate_int_bounds,
+    validate_sampling_params,
     validate_seed,
 )
 from model import GPT
 from tokenizer import get_eot_token_id, load_tokenizer, resolve_meta_path
-from train import list_checkpoints, load_checkpoint, resolve_checkpoint
+from train import (
+    checkpoint_ready,
+    list_checkpoints,
+    load_checkpoint,
+    resolve_checkpoint,
+)
 
 
 @dataclass
@@ -36,14 +41,9 @@ class SampleConfig:
 
     def __post_init__(self) -> None:
         validate_int_bounds(self, ((0, ("num_samples", "max_new_tokens")),))
-        if isinstance(self.temperature, bool) or self.temperature < 0:
-            raise ValueError(f"temperature must be >= 0, got {self.temperature}")
-        if self.top_k is not None and (not is_int(self.top_k) or self.top_k < 1):
-            raise ValueError(f"top_k must be None or >= 1, got {self.top_k!r}")
-        if self.top_p is not None and (
-            isinstance(self.top_p, bool) or not 0.0 < float(self.top_p) <= 1.0
-        ):
-            raise ValueError(f"top_p must be None or in (0, 1], got {self.top_p!r}")
+        validate_sampling_params(
+            temperature=self.temperature, top_k=self.top_k, top_p=self.top_p
+        )
         validate_seed(self.seed)
 
 
@@ -234,6 +234,7 @@ def _run_interactive(
     )
     active_cfg = replace(
         ckpt_cfg,
+        data_path=run_cfg.data_path,
         device=run_cfg.device,
         mixed_precision=run_cfg.mixed_precision,
     )
@@ -333,10 +334,7 @@ def main() -> None:
 
     run_cfg = TrainConfig.auto(device=args.device, data_path=args.data_path)
     try:
-        if (
-            args.checkpoint is None
-            and (run_cfg.checkpoint_dir / "model.safetensors").is_file()
-        ):
+        if args.checkpoint is None and checkpoint_ready(run_cfg):
             ckpt_dir = run_cfg.checkpoint_dir
         else:
             ckpt_dir = resolve_checkpoint(args.checkpoint, args.data_path)
@@ -360,12 +358,15 @@ def main() -> None:
     except ValueError as exc:
         parser.error(str(exc))
 
-    if args.interactive:
-        ckpt_cfg, model = load_checkpoint(ckpt_dir, device=run_cfg.device)
-        _run_interactive(run_cfg, sample_cfg, model, ckpt_cfg)
-        return
+    try:
+        if args.interactive:
+            ckpt_cfg, model = load_checkpoint(ckpt_dir, device=run_cfg.device)
+            _run_interactive(run_cfg, sample_cfg, model, ckpt_cfg)
+            return
 
-    sample(run_cfg, sample_cfg, checkpoint_dir=ckpt_dir)
+        sample(run_cfg, sample_cfg, checkpoint_dir=ckpt_dir)
+    except (OSError, TypeError, ValueError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

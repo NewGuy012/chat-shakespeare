@@ -25,7 +25,9 @@ from hyperparameters import (
     hash_payload,
     read_json,
     slug_part,
+    validate_float,
     validate_int_bounds,
+    validate_optim_params,
     validate_runtime,
     validate_seed,
 )
@@ -108,15 +110,13 @@ class SFTConfig:
             ),
         )
         validate_seed(self.seed)
-        if not 0.0 <= self.dropout < 1.0:
-            raise ValueError(f"dropout must be in [0, 1), got {self.dropout}")
-        if self.weight_decay < 0 or self.grad_clip < 0:
-            raise ValueError("weight_decay and grad_clip must be >= 0")
-        if self.learning_rate <= 0 or not 0.0 <= self.min_lr <= self.learning_rate:
-            raise ValueError(
-                f"Expected 0 <= min_lr <= learning_rate and learning_rate > 0, "
-                f"got min_lr={self.min_lr}, learning_rate={self.learning_rate}"
-            )
+        validate_optim_params(
+            learning_rate=self.learning_rate,
+            min_lr=self.min_lr,
+            weight_decay=self.weight_decay,
+            grad_clip=self.grad_clip,
+            dropout=self.dropout,
+        )
 
     def fingerprint(self) -> str:
         parent_cfg = read_json(Path(self.init_from) / "config.json") or {}
@@ -191,6 +191,14 @@ def load_jsonl_pairs(
     path: Path, val_fraction: float = 0.1
 ) -> dict[str, list[tuple[str, str]]]:
     """Load prompt/response pairs from a UTF-8 JSONL file and split train/val."""
+    validate_float(
+        "val_fraction",
+        val_fraction,
+        min_val=0.0,
+        max_val=1.0,
+        min_inclusive=False,
+        max_inclusive=False,
+    )
     pairs: list[tuple[str, str]] = []
     with Path(path).open(encoding="utf-8") as f:
         for line_no, raw in enumerate(f, start=1):
