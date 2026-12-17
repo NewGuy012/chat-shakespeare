@@ -749,5 +749,4 @@ class GPT(nn.Module):
         return {
             "top_tokens": top_tokens,
             "attentions": attentions if attentions is not None else [],
-            "context_len": ctx.size(1),
         }

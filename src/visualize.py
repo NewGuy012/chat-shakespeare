@@ -226,7 +226,6 @@ def next_token_chart(
                 "token": label,
                 "token_id": tid,
                 "raw": repr(raw),
-                "probability": float(prob),
                 "pct": float(prob) * 100.0,
             }
         )

@@ -589,7 +589,6 @@ def list_checkpoints(data_path: Path) -> list[dict[str, Any]]:
         stage = raw_stage if isinstance(raw_stage, str) and raw_stage else "pretrain"
         losses = saved.get("losses")
         loss_map = losses if isinstance(losses, dict) else {}
-        train_loss = as_float(loss_map.get("train"))
         val_loss = as_float(loss_map.get("val"))
         val_bpb = as_float(loss_map.get("val_bpb"))
         if stage == "pretrain" and val_bpb is None and val_loss is not None:
@@ -600,7 +599,6 @@ def list_checkpoints(data_path: Path) -> list[dict[str, Any]]:
 
         num_params = saved.get("num_params")
         resolved_params = num_params if is_int(num_params) else None
-        history = saved.get("history")
 
         entries.append(
             {
@@ -609,27 +607,21 @@ def list_checkpoints(data_path: Path) -> list[dict[str, Any]]:
                 "stage": stage,
                 "corpus": cfg.corpus_id or "tiny-shakespeare",
                 "arch": cfg.arch,
-                "init_from": str(saved.get("init_from", cfg.init_from)),
                 "tokenizer": (
                     f"bpe-{cfg.bpe_vocab_size}"
                     if cfg.tokenizer == "bpe"
                     else cfg.tokenizer
                 ),
-                "params": resolved_params,
                 "params_m": (resolved_params / 1e6)
                 if resolved_params is not None
                 else None,
-                "block_size": cfg.block_size,
                 "max_iters": cfg.max_iters,
-                "train_loss": train_loss,
                 "val_loss": val_loss,
                 "val_bpb": val_bpb,
                 "reward": as_float(metric_map.get("reward")),
                 "clean_stop_rate": as_float(metric_map.get("clean_stop_rate")),
-                "no_leak_rate": as_float(metric_map.get("no_leak_rate")),
                 "two_line_rate": as_float(metric_map.get("two_line_rate")),
                 "rhyme_rate": as_float(metric_map.get("rhyme_rate")),
-                "has_history": isinstance(history, list) and len(history) > 0,
             }
         )
 

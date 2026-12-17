@@ -226,7 +226,7 @@ def grpo_loss(
     mask: torch.Tensor,
     rewards: torch.Tensor,
     kl_coef: float = 0.05,
-) -> tuple[torch.Tensor, dict[str, float]]:
+) -> tuple[torch.Tensor, float]:
     """Compute group-relative policy gradient loss with non-negative Schulman k3 KL penalty."""
     mask_f = mask.to(dtype=policy_logp.dtype)
     counts = mask_f.sum(dim=-1).clamp_min(1.0)
@@ -234,20 +234,16 @@ def grpo_loss(
     delta = (ref_logp.detach() - policy_logp).clamp(-20.0, 20.0)
     kl_per_tok = torch.exp(delta) - delta - 1.0
     mean_kl = ((kl_per_tok * mask_f).sum(dim=-1) / counts).mean()
+    kl_val = float(mean_kl.detach().item())
 
     reward_std = rewards.std(unbiased=False)
     if float(reward_std.item()) < 1e-6:
-        loss = kl_coef * mean_kl
-        return loss, {"kl": float(mean_kl.detach().item()), "adv_std": 0.0}
+        return kl_coef * mean_kl, kl_val
 
     advantages = (rewards - rewards.mean()) / (reward_std + 1e-8)
     seq_logp = (policy_logp * mask_f).sum(dim=-1) / counts
     pg_loss = -(advantages.detach() * seq_logp).mean()
-    loss = pg_loss + kl_coef * mean_kl
-    return loss, {
-        "kl": float(mean_kl.detach().item()),
-        "adv_std": float(advantages.std(unbiased=False).detach().item()),
-    }
+    return pg_loss + kl_coef * mean_kl, kl_val
 
 
 def _decode_and_mask_rollouts(
@@ -464,7 +460,7 @@ def train_rl(
 
         with accelerator.autocast():
             policy_logp = token_logprobs(model, x_seq, y_seq, tok_vocab_size)
-            loss, stats = grpo_loss(
+            loss, kl = grpo_loss(
                 policy_logp, ref_logp, mask, rewards_t, kl_coef=rl_cfg.kl_coef
             )
 
@@ -497,12 +493,12 @@ def train_rl(
                     "two_line_rate": sum(s["two_line"] for s in scored) / len(scored),
                     "rhyme_rate": sum(s["rhyme"] for s in scored) / len(scored),
                 }
-            metrics["kl"] = stats["kl"]
+            metrics["kl"] = kl
             dt = max(time.perf_counter() - t_log, 1e-9)
             accelerator.print(
                 f"\tRL Step {iter_num}: reward {metrics['reward']:.3f}, "
                 f"stop {metrics['clean_stop_rate']:.0%}, 2-line {metrics['two_line_rate']:.0%}, "
-                f"rhyme {metrics['rhyme_rate']:.0%}, kl {stats['kl']:.4f}, norm {norm:.3f} ({dt:.1f}s)"
+                f"rhyme {metrics['rhyme_rate']:.0%}, kl {kl:.4f}, norm {norm:.3f} ({dt:.1f}s)"
             )
             if accelerator.is_main_process:
                 history.append(

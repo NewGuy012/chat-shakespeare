@@ -52,7 +52,6 @@ from tokenizer import (
     tokenize_bpe,
     tokenize_char,
     tokenize_gpt2,
-    tokenize_pieces,
     tokens_ready,
 )
 from train import (
@@ -832,10 +831,6 @@ class PipelineTests(unittest.TestCase):
                 compute_bpb(4.0, cfg.meta_path) or 0.0, expected_bpb, places=6
             )
             self.assertIsNotNone(get_eot_token_id(cfg.meta_path))
-            self.assertEqual(
-                "".join(p for _, p in tokenize_pieces("ROMEO:\n", cfg.meta_path)),
-                "ROMEO:\n",
-            )
 
             _reset_acc()
             char_cfg = _tiny_cfg(tmp, tokenizer="char", max_iters=2, log_iters=1)
@@ -852,7 +847,6 @@ class PipelineTests(unittest.TestCase):
                 [char_cfg.checkpoint_name, cfg.checkpoint_name],
             )
             self.assertEqual(runs[1]["corpus"], cfg.corpus_id)
-            self.assertTrue(runs[1]["has_history"])
 
     def test_sft_and_rl_pipeline(self) -> None:
         splits = extract_dialogue_pairs(_DS)
@@ -909,11 +903,10 @@ class PipelineTests(unittest.TestCase):
         pol = torch.tensor([[-1.0, -2.0], [-1.5, -1.5]], requires_grad=True)
         ref = pol.detach().clone()
         mask = torch.ones((2, 2), dtype=torch.bool)
-        loss_tie, stats_tie = grpo_loss(
+        loss_tie, kl_tie = grpo_loss(
             pol, ref, mask, torch.tensor([0.5, 0.5]), kl_coef=0.05
         )
-        self.assertAlmostEqual(stats_tie["kl"], 0.0, places=6)
-        self.assertEqual(stats_tie["adv_std"], 0.0)
+        self.assertAlmostEqual(kl_tie, 0.0, places=6)
         self.assertTrue(torch.isfinite(loss_tie))
         loss_pg, _ = grpo_loss(pol, ref, mask, torch.tensor([1.0, 0.0]), kl_coef=0.0)
         loss_pg.backward()

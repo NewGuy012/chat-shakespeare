@@ -398,9 +398,3 @@ def resolve_meta_path(
         if fallback.is_file():
             return fallback
     return cfg.meta_path
-
-
-def tokenize_pieces(text: str, meta_path: Path | None = None) -> list[tuple[int, str]]:
-    """Return (token_id, decoded_piece) pairs for each token in text."""
-    _, encode, decode = load_tokenizer(meta_path)
-    return [(tid, decode([tid])) for tid in encode(text)]
