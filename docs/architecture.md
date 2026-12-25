@@ -12,6 +12,11 @@ Chat Shakespeare is a minimal, from-scratch **GPT (Generative Pre-trained Transf
   - [Hardware Presets](#hardware-presets)
 - [5. Sampling and Model X-Ray](#5-sampling-and-model-x-ray)
 - [6. Beyond Chat Shakespeare: Frontier LLMs](#6-beyond-chat-shakespeare-frontier-llms)
+  - [Pretraining, Optimizers, and Scaling](#pretraining-optimizers-and-scaling)
+  - [Post-Training, Reasoning, and Adaptation](#post-training-reasoning-and-adaptation)
+  - [Frontier Architectures](#frontier-architectures)
+  - [Inference Serving and Systems](#inference-serving-and-systems)
+  - [Agents, Context Engineering, and Interpretability](#agents-context-engineering-and-interpretability)
 - [7. Learn by Doing: 8 Hands-On Experiments](#7-learn-by-doing-8-hands-on-experiments)
 - [8. Reference](#8-reference)
   - [Code Reading Map](#code-reading-map)
@@ -215,10 +220,38 @@ flowchart LR
 | **Interaction** | Completion, single-turn dialogue (SFT), and rhyming couplets (RL) | Multi-turn chat, tool use, adaptive "thinking" |
 | **Hardware** | CPU, Apple Silicon, or 1–8 GPUs | Thousands of GPUs/TPUs |
 
-- **Frontier Pretraining**: Trillion-token filtered/deduplicated corpora; Data + Tensor + Pipeline + FSDP/ZeRO parallelism across clusters; mid-training context extension (adjusting RoPE frequencies); native multimodal tokenization into one shared Transformer.
-- **Post-Training (SFT & RL)**: Multi-turn chat/tool-call templates with assistant-only loss masking; preference alignment (**RLHF** / **DPO**); **verifiable-reward RL** (math, code tests) that teaches models to spend internal thinking tokens and self-correct.
-- **Frontier Architectures**: **Sparse Mixture-of-Experts (MoE)** (routing tokens to a subset of expert MLPs); **GQA** / **MLA** (shrinking KV caches); alternating **sliding-window attention** and **State Space Models (SSMs)** for $O(T)$ long context; **SwiGLU** gated MLPs; **multi-token prediction** and **speculative decoding**.
-- **From Model to Agent**: Weights alone only map tokens to tokens. Production agents wrap the model in an **agent harness** (observe–think–act loop, sandboxes, context compaction), **MCP** (standard protocol for tools/data), **Skills** (modular on-disk workflows), and **orchestration** (parallel subagents)—alongside **RAG**, schema-constrained **structured outputs**, **FP8/INT4 quantization** + serving engines (vLLM/SGLang), and automated **evals**.
+### Pretraining, Optimizers, and Scaling
+
+- **Data, Synthetic Corpora, and Mid-Training**: Trillion-token filtered and deduplicated mixes (web, code, math, multilingual) paired with curated **synthetic data**; a **mid-training** phase anneals onto high-quality reasoning/code corpora while adjusting RoPE frequencies for long-context extension.
+- **LR Schedules (`get_lr()`)**: Beyond fixed-horizon cosine decay ([`src/train.py`](../src/train.py)), many frontier runs use **WSD (Warmup–Stable–Decay)** schedules so checkpoints stay reusable and annealing branches can fork without restarting from step 0.
+- **Optimizers and Low Precision (`configure_optimizers()`)**: Alongside fused AdamW ([`src/model.py`](../src/model.py)), **Muon** (Newton-Schulz orthogonalized updates on 2D matrices) speeds convergence and stabilizes large runs. Native **FP8** and **FP4 / NVFP4** training (with outlier transforms) replace `bf16`/`fp16` on newer accelerators to multiply throughput.
+- **5D Parallelism, Over-Training, and Multimodality**: Clusters combine **Data** (incl. FSDP/ZeRO), **Tensor**, **Pipeline**, **Context Parallelism (CP)** for long sequences, and **Expert Parallelism (EP)** for MoE. Models are routinely **over-trained** past Chinchilla-optimal token counts to shrink serving cost, with **native multimodal tokenization** (images, audio, video) entering one shared Transformer.
+
+### Post-Training, Reasoning, and Adaptation
+
+- **Templates and Preference Alignment**: Multi-turn chat and tool-call templates scale [`src/sft.py`](../src/sft.py)'s `-1` target masking to assistant-only spans, followed by preference alignment (**RLHF** / **DPO**) for tone, helpfulness, and safety.
+- **RLVR and GRPO Successors**: **Verifiable-reward RL** (unit tests, math checkers, schema validators) scales [`src/rl.py`](../src/rl.py)'s mini-GRPO with **DAPO** (decoupled clipping, dynamic sampling, token-level loss), **Dr. GRPO** (removing length/std bias), and **GSPO** (sequence-level group optimization) to stabilize long-horizon reasoning runs.
+- **Test-Time Compute and Agentic RL**: Models spend **adaptive internal "thinking" tokens** scaled to problem difficulty and train via **multi-turn agentic RL** inside live code, terminal, and browser sandboxes.
+- **Distillation and Lightweight Adaptation**: **Reasoning / on-policy distillation** transfers frontier capabilities into fast smaller models, while **LoRA / QLoRA** adapt frozen base weights on a single GPU without full fine-tuning.
+
+### Frontier Architectures
+
+- **Fine-Grained Sparse MoE and Gated MLPs**: Routing each token to a small subset of **routed experts** alongside **shared experts** (with auxiliary-loss-free load balancing) decouples total capacity from active FLOPs per token; **SwiGLU** gated MLPs replace [`src/model.py`](../src/model.py)'s dense `ReLU²` MLP.
+- **Memory-Efficient and Hybrid Attention**: Alongside **QK-Norm**, frontier models cut KV-cache memory via **GQA** and DeepSeek-style **MLA** (low-rank KV compression). **Hybrid linear/SSM** (e.g., Mamba-2, Gated DeltaNet) interleaved with full attention, plus **native / dynamic sparse attention** (e.g., NSA, DeepSeek Sparse Attention / **DSA**), approach $O(T)$ long-context scaling.
+- **Beyond Next-Token Dense Transformers**: **Multi-token prediction (MTP)** auxiliary heads improve training signal and draft speed; emerging **block/masked diffusion LLMs** decode tokens in parallel, and **byte-level latent models** explore replacing static BPE vocabularies altogether.
+
+### Inference Serving and Systems
+
+- **Disaggregated Prefill–Decode (PD)**: Production serving separates compute-bound prompt prefill from HBM-bandwidth-bound decode—splitting the two phases combined inside `GPT.generate_stream()`'s `KVCache` loop ([`src/model.py`](../src/model.py)) onto dedicated pools connected via fast interconnects.
+- **KV Management and Batching**: **PagedAttention** eliminates KV-cache fragmentation, **RadixAttention / KV prefix caching** reuses shared system/codebase prefixes across requests, and **continuous batching** keeps GPU utilization high under uneven turn lengths.
+- **Speculative Decoding, Quantization, and Constrained Output**: **Speculative decoding** drafts multiple tokens cheaply and verifies them in one parallel pass without changing the output distribution; **`FP8` / `INT4` / `FP4`** quantization shrinks weights and KV caches; grammar/schema-constrained **structured outputs** generalize `valid_vocab_size` logit masking—all orchestrated by engines like **vLLM** and **SGLang**.
+
+### Agents, Context Engineering, and Interpretability
+
+- **Agent Harnesses, Computer Use, and Security**: Production wrappers turn [`src/sample.py`](../src/sample.py)'s single pass into an **observe–think–act** loop with tool permissions and sandboxed **computer use** (terminal, browser, GUI), defended against prompt injection via least-privilege boundaries and isolation.
+- **Context Engineering and RAG**: Rather than stuffing everything into a 1M-token window (which degrades into **context rot**), systems actively **write, select, compress/compact, and isolate** state across turns with **cache-aware prompt layouts** and **RAG** retrieval.
+- **Open Standards and Orchestration**: **MCP** standardizes agent-to-tool connections, **A2A** handles agent-to-agent delegation across vendors, **`AGENTS.md`** encodes concise repository conventions, **Skills** package on-demand workflows, and **orchestration** coordinates parallel subagents in isolated workspaces.
+- **Evals and Mechanistic Interpretability**: Automated task **evals** (coding, math, safety, multi-step tool use) measure real capability beyond `val_bpb`, while **mechanistic interpretability** (feature probing, sparse autoencoders) scales up the attention and next-token probability visibility shown in [`main.py`](../main.py)'s **X-Ray** tab.
 
 ---
 
