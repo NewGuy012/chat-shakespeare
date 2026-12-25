@@ -55,11 +55,12 @@ Tokenizers map text to integer IDs (`encode`) and back (`decode`). Three options
 | **Unit** | Learned Shakespeare subwords + `<\|endoftext\|>` | Individual characters | General English subwords + `<\|endoftext\|>` |
 | **Tokenizer `vocab_size`** | **1,024** default (`--vocab-size`, min **257**) | **65** (unique chars in Tiny Shakespeare) | **50,257** |
 | **Model embedding rows** | **1,024** (aligned to 64 if custom) | **128** (`65` padded to `2 × 64`) | **50,304** (`50,257` padded to `786 × 64`) |
-| **Compression** | ~2.4× vs. `char` | 1 char = 1 token | Highest |
+| **Compression** | ~2.4× vs. `char` | 1 char = 1 token | Highest (~3.3× vs. `char`) |
 | **Unknown chars** | Handled via byte-level fallback | Raises `ValueError` | Handled via byte-level fallback |
 | **Best for** | Scratch training (default) | Inspecting character-level learning | Fine-tuning pretrained GPT-2 |
 
 - **Why 1,024-token Byte-Level BPE?** It gives ~2.4× more play text per `block_size` window than `char`, avoids GPT-2's 50K mostly unused embedding rows, and falls back to 256 raw bytes (+ `<|endoftext|>`, hence `min = 257`) so any UTF-8 prompt works.
+- **Pure-Python training, Rust runtime:** Because `tokenizers>=1.0` removed `BpeTrainer`, `_train_byte_bpe()` learns merges in pure Python and executes encoding/decoding via the compiled `tokenizers` v1.0+ Rust runtime.
 - **64-aligned embeddings:** `pad_vocab_size()` ([`src/hyperparameters.py`](../src/hyperparameters.py)) pads embedding tables up to multiples of 64 for faster GPU/SIMD matmuls; padded IDs are masked to `-inf` during sampling.
 - **Splits & custom corpora:** Tiny Shakespeare (`Trelis/tiny-shakespeare`, pinned revision via `huggingface_hub`) or `--text-file` (90%/10% split near a newline, keyed by SHA-256 `corpus_id`) is stored as `train.safetensors`, `val.safetensors`, and `meta.json` (plus `tokenizer.json` for BPE). Writes use temp siblings via `atomic_path()` with `meta.json` written last, avoiding `pickle` security risks and half-written caches. `meta.json` records byte/token counts so `compute_bpb()` can report tokenizer-independent **Bits-Per-Byte (BPB)**.
 
@@ -77,7 +78,7 @@ Input x: [ F, i, r, s, t,  , C, i ]      (positions 0..7)
 Target y:[ i, r, s, t,  , C, i, t ]      (positions 1..8)
 ```
 
-One `(B, T)` batch yields `B × T` parallel next-token predictions (thanks to the causal mask preventing tokens from peeking ahead). `TokenBatcher` keeps small splits (`<= 256 MB`) resident on the target device for zero-copy vectorized indexing, streams larger splits from CPU RAM (`non_blocking=True` on CUDA), and uses seeded `torch.Generator`s (`iter_eval()` resets its seed every eval for consistent comparisons).
+One `(B, T)` batch yields `B × T` parallel next-token predictions (thanks to the causal mask preventing tokens from peeking ahead). `TokenBatcher` keeps small splits (`<= 256 MB`) resident on the target device for on-device vectorized indexing (avoiding CPU→GPU copies), streams larger splits from CPU RAM (`non_blocking=True` on CUDA), and uses seeded `torch.Generator`s (`iter_eval()` resets its seed every eval for consistent comparisons).
 
 ---
 
@@ -133,7 +134,7 @@ flowchart LR
 ```
 
 - **Loss, BPB, & Early Stopping**: Cross-entropy loss scores the true next token as $-\ln(p)$. At step 0, random weights yield loss $\approx \ln(V)$ (~`6.93` for default 1,024-token BPE, ~`4.85` for 65-char padded to 128, ~`10.83` for GPT-2 padded to 50,304). `compute_bpb()` converts `val_loss` into **Bits-Per-Byte**: $\text{BPB} = (\text{val\_loss} / \ln 2) \times (\text{val\_tokens} / \text{val\_bytes})$, enabling apples-to-apples comparisons across tokenizers. Pass `--early-stopping N` to snapshot best validation weights on CPU and restore them after `N` non-improving evals.
-- **Optimization & Schedule**: `configure_optimizers()` runs fused `AdamW` with `weight_decay = 0.1` on 2D+ weight matrices and `0.0` on 1D biases/norms. Gradients are clipped at `grad_clip = 1.0` when synced, and `get_lr()` linearly warms up (`warmup_iters`) then cosine-decays to `min_lr` (`0.1 × learning_rate`; set `lr_decay_iters=0` for constant LR).
+- **Optimization & Schedule**: `configure_optimizers()` runs fused `AdamW` with `weight_decay = 0.1` on 2D+ weight matrices (Linear weights and embeddings) and `0.0` on 1D biases/norms. Gradients are clipped at `grad_clip = 1.0` when synced, and `get_lr()` linearly warms up (`warmup_iters`) then cosine-decays to `min_lr` (`0.1 × learning_rate`; set `lr_decay_iters=0` for constant LR).
 
 ### Hardware Presets
 
@@ -144,8 +145,10 @@ flowchart LR
 | `cpu` | 4L / 4H / 128d (~0.92M) | 128 | 16 × 2 | `1.5e-3` / `0.99` | 1,000 | `no` (`fp32`) | `False` |
 | `mps` | 6L / 6H / 384d (~11.02M) | 256 | 32 × 2 | `1e-3` / `0.99` | 3,000 | `bf16` (macOS 14+) | `False` |
 | `cuda` (`<12GB`) | 6L / 6H / 384d (~11.02M) | 256 | 32 × 2 | `1e-3` / `0.99` | 5,000 | `bf16` / `fp16` | `True` (`reduce-overhead`) |
-| `cuda` (`12–39GB`) | 6L / 6H / 384d (~11.02M) | 256 | 64 × 1 | `1e-3` / `0.99` | 5,000 | `bf16` / `fp16` | `True` (`reduce-overhead`) |
-| `cuda` (`>=40GB`) | 6L / 6H / 384d (~11.02M) | 256 | 128 × 1 | `1.4e-3` / `0.95` | 2,500 | `bf16` | `True` (`reduce-overhead`) |
+| `cuda` (`12–<40GB`) | 6L / 6H / 384d (~11.02M) | 256 | 64 × 1 | `1e-3` / `0.99` | 5,000 | `bf16` / `fp16` | `True` (`reduce-overhead`) |
+| `cuda` (`>=40GB`) | 6L / 6H / 384d (~11.02M) | 256 | 128 × 1 | `1.4e-3` / `0.95` | 2,500 | `bf16` / `fp16` | `True` (`reduce-overhead`) |
+
+*(All CUDA tiers auto-select `bf16` when supported—e.g., Ampere+ GPUs—and fall back to `fp16` otherwise.)*
 
 ### Caching, Artifacts, and Leaderboard
 
@@ -156,12 +159,12 @@ data/
 │   ├── <tokenizer>/                       # train.safetensors, val.safetensors, meta.json (+ tokenizer.json)
 │   └── <corpus_id>/<tokenizer>/           # Isolated caches for --text-file corpora
 └── checkpoints/
-    └── <stage>-...-<12-char-sha256>/
+    └── <run-slug>-<12-char-sha256>/       # e.g. scratch-..., gpt2-..., sft-..., or rl-...
         ├── model.safetensors              # Unwrapped model weights
         └── config.json                    # Portable config, fingerprint, metrics, & history
 ```
 
-`TrainConfig.fingerprint()` hashes training-affecting fields (ignoring `log_iters`, `eval_iters`, `compile`, `data_path`) so unchanged runs reuse cached checkpoints unless `--overwrite` is passed. `to_dict()` strips host paths (`data_path`, `text_file`) so checkpoint folders are portable. `list_checkpoints()` ranks `pretrain` by `val_bpb`, `sft` by `val_loss`, and `rl` by mean `reward`.
+`TrainConfig.fingerprint()` hashes training-affecting fields (ignoring `device`, `compile`/`compile_mode`, `log_iters`, `eval_iters`, and host paths) so unchanged runs reuse cached checkpoints unless `--overwrite` is passed. `to_dict()` strips host paths (`data_path`, `text_file`) so checkpoint folders are portable. `list_checkpoints()` ranks `pretrain` by `val_bpb`, `sft` by `val_loss`, and `rl` by mean `reward`.
 
 ### Stage 2: Dialogue SFT (`src/sft.py`)
 
@@ -172,7 +175,7 @@ Pretrained base models ramble across characters endlessly. `extract_dialogue_pai
 Starting from an SFT (or base) checkpoint, `train_rl()` runs **mini-GRPO** without a critic or learned reward model:
 1. Samples `group_size = 8` completions per prompt cue (`max_new_tokens = 48`).
 2. Scores each rollout in `[0, 1]` using the deterministic `score_couplet()` rubric (clean `<|endoftext|>` stop, no speaker-prefix leak, 2-line count, line length, trigram anti-repetition penalty, and ending-word rhyme).
-3. Normalizes advantages within each group and optimizes `grpo_loss()` with a non-negative Schulman `k3` KL penalty (`kl_coef = 0.05`) against a frozen reference policy. Setting `--kl-coef 0.0` demonstrates **reward hacking** live.
+3. Normalizes advantages within each group and optimizes `grpo_loss()` with a non-negative Schulman `k3` KL penalty (`kl_coef = 0.05`) against a frozen reference policy. It is *mini*-GRPO because each rollout group gets a single on-policy gradient update—no PPO importance-ratio clipping or multi-epoch reuse. Setting `--kl-coef 0.0` demonstrates **reward hacking** live.
 
 ---
 
@@ -206,10 +209,10 @@ flowchart LR
 | Dimension | Chat Shakespeare | Frontier LLMs (e.g., Gemini 4) |
 | :--- | :--- | :--- |
 | **Pipeline** | Pretraining + Dialogue SFT + Couplet GRPO | Pretraining + Long-context + SFT + RL |
-| **Data & Modalities** | ~1.1 MB text | Trillions of tokens (text, code, images, audio, video) |
+| **Data & Modalities** | ~1.34 MB text | Trillions of tokens (text, code, images, audio, video) |
 | **Context (`block_size`)** | 128–256 tokens | Up to **1M+ tokens** |
 | **Architecture** | Small dense GPT (~1M–11M params) | Large **Sparse MoE** + compressed-KV attention |
-| **Interaction** | Completion / single-turn couplets | Multi-turn chat, tool use, adaptive "thinking" |
+| **Interaction** | Completion, single-turn dialogue (SFT), and rhyming couplets (RL) | Multi-turn chat, tool use, adaptive "thinking" |
 | **Hardware** | CPU, Apple Silicon, or 1–8 GPUs | Thousands of GPUs/TPUs |
 
 - **Frontier Pretraining**: Trillion-token filtered/deduplicated corpora; Data + Tensor + Pipeline + FSDP/ZeRO parallelism across clusters; mid-training context extension (adjusting RoPE frequencies); native multimodal tokenization into one shared Transformer.
@@ -269,5 +272,8 @@ Launch the studio with `uv run marimo edit main.py` (changing `TrainConfig` auto
 | `mixed_precision` / `compile` / `compile_mode` | `TrainConfig` | `no` (`fp32`), `bf16`, `fp16` (MPS supports `bf16`/`no`), and `torch.compile` settings |
 | `seed` | `TrainConfig` / `SampleConfig` | RNG seed (`42` default in training; `None` by default in sampling) |
 | `start` / `num_samples` / `max_new_tokens` | `SampleConfig` | Prompt text, parallel sequences, and max generated tokens |
-| `temperature` / `top_k` / `top_p` | `SampleConfig` | `0.0` greedy or sampling temperature, top-`k` cap (`None`/`0` off), nucleus mass (`0 < p <= 1`) |
+| `temperature` / `top_k` / `top_p` | `SampleConfig` | `0.0` greedy or sampling temp, top-`k` (`None` off; `0` in CLI/UI), nucleus mass (`0 < p <= 1`; `0` in CLI/REPL or `1.0` in UI disables) |
 | `stop_on_eot` / `stream` | `SampleConfig` | Stop at `<\|endoftext\|>` and yield decoded text incrementally |
+| `data_file` / `eval_samples` | `SFTConfig` | Custom JSONL prompt/response path (`--data`) and val cues scored for `clean_stop_rate` / `no_leak_rate` |
+| `learning_rate` / `weight_decay` | `SFTConfig` | Fine-tuning LR (`2e-4` default; `3e-5` in `RLConfig`) and weight decay (`0.01`; `0.0` in `RLConfig`) |
+| `group_size` / `kl_coef` / `max_new_tokens` / `temperature` / `top_k` / `eval_prompts` | `RLConfig` | Rollouts per cue (`8`), `k3` KL penalty (`0.05`; `0.0` disables), rollout cap (`48`), sampling (`0.9` / `50`; `None` or CLI `0` disables `top_k`), and val cues scored (`16`) |

@@ -86,7 +86,7 @@ uv run python src/train.py --help   # also sft.py, rl.py, sample.py
 uv run python -m unittest discover -s tests
 ```
 
-- **Cloud GPU note:** First CUDA runs take extra time compiling kernels (`--no-compile` skips this for quick checks). Linux uses CUDA 13 wheels by default; adjust [`pyproject.toml`](pyproject.toml) if your host requires CUDA 12.
+- **Cloud GPU note:** First CUDA runs take extra time compiling kernels (`--no-compile` skips this for quick checks). PyTorch's default PyPI Linux wheels bundle CUDA 13; if your host requires CUDA 12, add a PyTorch `cu12x` `[[tool.uv.index]]` / `[tool.uv.sources]` override in [`pyproject.toml`](pyproject.toml).
 
 </details>
 
