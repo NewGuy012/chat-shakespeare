@@ -197,23 +197,25 @@ def token_logprobs(
     x: torch.Tensor,
     y: torch.Tensor,
     valid_vocab_size: int | None = None,
+    *,
+    start_pos: int = 0,
 ) -> torch.Tensor:
-    """Compute per-token float32 log-probabilities log P(y_t | x_<=t) of shape (B, T)."""
+    """Compute per-token float32 log-probabilities log P(y_t | x_<=t) from start_pos onward."""
     x = x.contiguous()
-    y = y.contiguous()
-    logits, _ = model(x, full_logits=True)
+    y_slice = y[:, start_pos:].contiguous()
+    logits, _ = model(x, logits_from=start_pos)
     if logits is None:
         raise RuntimeError("Expected logits from model forward")
     scores = logits.float()
     if valid_vocab_size is not None and valid_vocab_size < scores.size(-1):
-        if y.numel() == 0 or int(y.max().item()) < valid_vocab_size:
+        if y_slice.numel() == 0 or int(y_slice.max().item()) < valid_vocab_size:
             scores = scores[:, :, :valid_vocab_size]
         else:
             scores = scores.clone()
             scores[:, :, valid_vocab_size:] = -float("inf")
     return -F.cross_entropy(
-        scores.reshape(-1, scores.size(-1)), y.reshape(-1), reduction="none"
-    ).view_as(y)
+        scores.reshape(-1, scores.size(-1)), y_slice.reshape(-1), reduction="none"
+    ).view_as(y_slice)
 
 
 def grpo_loss(
@@ -244,15 +246,12 @@ def grpo_loss(
 
 def _decode_and_mask_rollouts(
     gen: torch.Tensor,
-    prompt_len: int,
-    seq_len: int,
     eot_id: int,
     decode: Callable[[list[int]], str],
 ) -> tuple[torch.Tensor, list[dict[str, float]]]:
     bsz, gen_len = gen.size()
-    mask = torch.zeros((bsz, seq_len), dtype=torch.bool, device=gen.device)
+    mask = torch.zeros((bsz, gen_len), dtype=torch.bool, device=gen.device)
     scores: list[dict[str, float]] = []
-    start_pos = prompt_len - 1
 
     for row_idx, row in enumerate(gen.tolist()):
         if eot_id in row:
@@ -264,7 +263,7 @@ def _decode_and_mask_rollouts(
             stopped_cleanly = False
             valid_len = gen_len
             text = decode(row)
-        mask[row_idx, start_pos : start_pos + valid_len] = True
+        mask[row_idx, :valid_len] = True
         scores.append(score_couplet(text, stopped_cleanly))
     return mask, scores
 
@@ -435,21 +434,10 @@ def train_rl(
             )
 
         gen = rollouts[:, prompt_len:]
-        if gen.size(1) < rl_cfg.max_new_tokens:
-            eot_col = torch.full(
-                (rl_cfg.group_size, 1),
-                eot_id,
-                dtype=torch.long,
-                device=accelerator.device,
-            )
-            rollouts = torch.cat([rollouts, eot_col], dim=1)
-            gen = rollouts[:, prompt_len:]
-
         x_seq = rollouts[:, :-1].contiguous()
         y_seq = rollouts[:, 1:].contiguous()
-        mask, scored = _decode_and_mask_rollouts(
-            gen, prompt_len, y_seq.size(1), eot_id, decode
-        )
+        start_pos = prompt_len - 1
+        mask, scored = _decode_and_mask_rollouts(gen, eot_id, decode)
         rewards_t = torch.tensor(
             [s["reward"] for s in scored],
             dtype=torch.float32,
@@ -457,10 +445,14 @@ def train_rl(
         )
 
         with torch.no_grad(), accelerator.autocast():
-            ref_logp = token_logprobs(ref_model, x_seq, y_seq, tok_vocab_size)
+            ref_logp = token_logprobs(
+                ref_model, x_seq, y_seq, tok_vocab_size, start_pos=start_pos
+            )
 
         with accelerator.autocast():
-            policy_logp = token_logprobs(model, x_seq, y_seq, tok_vocab_size)
+            policy_logp = token_logprobs(
+                model, x_seq, y_seq, tok_vocab_size, start_pos=start_pos
+            )
             loss, kl = grpo_loss(
                 policy_logp, ref_logp, mask, rewards_t, kl_coef=rl_cfg.kl_coef
             )

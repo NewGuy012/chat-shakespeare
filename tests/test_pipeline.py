@@ -366,6 +366,16 @@ class PipelineTests(unittest.TestCase):
             assert uncached is not None and cached is not None
             self.assertTrue(torch.allclose(uncached, cached, atol=1e-4))
 
+            # logits_from matches sliced full logits and rejects out-of-range indices.
+            full_logits, _ = model(full_idx, logits_from=0)
+            tail_logits, _ = model(full_idx, logits_from=3)
+            assert full_logits is not None and tail_logits is not None
+            self.assertTrue(
+                torch.allclose(full_logits[:, 3:, :], tail_logits, atol=1e-5)
+            )
+            with self.assertRaises(ValueError):
+                model(full_idx, logits_from=full_idx.size(1))
+
             # Sliding window past block_size + valid_vocab_size + top_p + seeded stream parity.
             out = model.generate(idx, max_new_tokens=9, top_k=4, valid_vocab_size=10)
             self.assertEqual(out.shape, (1, 12))
@@ -450,8 +460,8 @@ class PipelineTests(unittest.TestCase):
             out_batch = m_stop.generate(
                 idx.expand(2, -1), max_new_tokens=5, temperature=0.0, stop_token_id=0
             )
-            self.assertEqual(out_batch[0, 3:].tolist(), [0])
-            self.assertEqual(out_batch[1, 3:].tolist(), [3])
+            self.assertEqual(out_batch[0, 3:].tolist(), [0, 0])
+            self.assertEqual(out_batch[1, 3:].tolist(), [3, 0])
 
         # Pretrained Conv1D transpose + vocab padding zeroing + tied weights.
         tiny_spec = {"gpt2": {"n_layer": 1, "n_head": 2, "n_embd": 8}}
@@ -973,14 +983,13 @@ class PipelineTests(unittest.TestCase):
             GPTConfig(block_size=12, vocab_size=16, n_layer=1, n_head=2, n_embd=8)
         )
         tiny_m.eval()
-        lp = token_logprobs(
-            tiny_m,
-            torch.randint(0, 10, (2, 4)),
-            torch.randint(0, 10, (2, 4)),
-            valid_vocab_size=10,
-        )
+        x_lp = torch.randint(0, 10, (2, 4))
+        y_lp = torch.randint(0, 10, (2, 4))
+        lp = token_logprobs(tiny_m, x_lp, y_lp, valid_vocab_size=10)
         self.assertEqual(lp.shape, (2, 4))
         self.assertTrue(bool((lp <= 0).all()))
+        lp_tail = token_logprobs(tiny_m, x_lp, y_lp, valid_vocab_size=10, start_pos=2)
+        self.assertTrue(torch.allclose(lp[:, 2:], lp_tail, atol=1e-5))
 
         with (
             tempfile.TemporaryDirectory() as tmp,

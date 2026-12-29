@@ -201,17 +201,15 @@ class CausalSelfAttention(nn.Module):
 
         if attn_out is not None:
             scores = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(head_dim))
-            if attn_mask is not None:
-                scores = scores.masked_fill(~attn_mask, float("-inf"))
-            elif is_causal:
-                causal = torch.ones(
+            mask = attn_mask
+            if mask is None and is_causal:
+                mask = torch.ones(
                     T, k.size(2), dtype=torch.bool, device=x.device
                 ).tril()
-                scores = scores.masked_fill(~causal, float("-inf"))
+            if mask is not None:
+                scores = scores.masked_fill(~mask, float("-inf"))
             weights = F.softmax(scores.float(), dim=-1)
             attn_out.append(weights[0].detach().cpu())
-            if self.training and self.dropout > 0:
-                weights = F.dropout(weights, p=self.dropout)
             y = weights.to(v.dtype) @ v
         else:
             y = F.scaled_dot_product_attention(
@@ -423,7 +421,7 @@ class GPT(nn.Module):
         kv_cache: KVCache | None = None,
         return_logits: bool = True,
         attn_out: list[torch.Tensor] | None = None,
-        full_logits: bool = False,
+        logits_from: int | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         if idx.ndim != 2 or idx.size(1) == 0:
             raise ValueError(
@@ -466,7 +464,15 @@ class GPT(nn.Module):
                 logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1
             )
             return (logits if return_logits else None), loss
-        return self.lm_head(x if full_logits else x[:, [-1], :]), None
+        if logits_from is None:
+            head_in = x[:, [-1], :]
+        else:
+            if not is_int(logits_from) or not -t <= logits_from < t:
+                raise ValueError(
+                    f"logits_from must be in [{-t}, {t}), got {logits_from!r}"
+                )
+            head_in = x[:, logits_from:, :]
+        return self.lm_head(head_in), None
 
     def crop_block_size(self, block_size: int) -> None:
         """Shrink block_size (e.g., when fine-tuning 1024-ctx GPT-2 with shorter context)."""
@@ -610,12 +616,12 @@ class GPT(nn.Module):
         if max_new_tokens == 0:
             return
 
-        bsz, prompt_len = idx.size()
+        bsz, _ = idx.size()
         block_size = self.config.block_size
-        out = torch.empty(
-            (bsz, prompt_len + max_new_tokens), dtype=torch.long, device=idx.device
-        )
-        out[:, :prompt_len] = idx
+        ctx = idx[:, -block_size:]
+        win_len = ctx.size(1)
+        window = torch.empty((bsz, block_size), dtype=torch.long, device=idx.device)
+        window[:, :win_len] = ctx
 
         kv_cache = KVCache(self.config.n_layer, block_size)
         generator = (
@@ -632,25 +638,19 @@ class GPT(nn.Module):
         cache_len = 0
 
         for step in range(max_new_tokens):
-            cur_end = prompt_len + step
             if step == 0:
-                ctx = out[:, max(0, prompt_len - block_size) : prompt_len]
-                logits, _ = self(ctx, pos_offset=0, kv_cache=kv_cache)
-                cache_len = ctx.size(1)
+                logits, _ = self(window[:, :win_len], pos_offset=0, kv_cache=kv_cache)
+                cache_len = win_len
             elif cache_len < block_size:
                 logits, _ = self(
-                    out[:, cur_end - 1 : cur_end],
+                    window[:, win_len - 1 : win_len],
                     pos_offset=cache_len,
                     kv_cache=kv_cache,
                 )
                 cache_len += 1
             else:
-                logits, _ = self(
-                    out[:, cur_end - slide_keep : cur_end],
-                    pos_offset=0,
-                    kv_cache=kv_cache,
-                )
-                cache_len = slide_keep
+                logits, _ = self(window[:, :win_len], pos_offset=0, kv_cache=kv_cache)
+                cache_len = win_len
 
             next_tok = _sample_from_logits(
                 logits,
@@ -667,11 +667,21 @@ class GPT(nn.Module):
                 else:
                     next_tok = torch.where(finished, stop_token_id, next_tok)
                     finished = finished | (next_tok == stop_token_id)
-                    if bool(finished.all()):
-                        return
 
-            out[:, cur_end] = next_tok
+            if win_len == block_size:
+                if slide_keep > 1:
+                    window[:, : slide_keep - 1] = window[
+                        :, block_size - slide_keep + 1 :
+                    ].clone()
+                window[:, slide_keep - 1] = next_tok
+                win_len = slide_keep
+            else:
+                window[:, win_len] = next_tok
+                win_len += 1
+
             yield next_tok
+            if finished is not None and bool(finished.all()):
+                return
 
     @torch.no_grad()
     def generate(
@@ -687,22 +697,35 @@ class GPT(nn.Module):
         seed: int | None = None,
     ) -> torch.Tensor:
         """Generate up to max_new_tokens tokens and return (batch, prompt_len + generated)."""
-        steps = [
-            tok.unsqueeze(1)
-            for tok in self.generate_stream(
-                idx,
-                max_new_tokens,
-                temperature=temperature,
-                top_k=top_k,
-                top_p=top_p,
-                valid_vocab_size=valid_vocab_size,
-                stop_token_id=stop_token_id,
-                seed=seed,
-            )
-        ]
-        if not steps:
+        _validate_sampling_args(
+            idx,
+            max_new_tokens,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            valid_vocab_size=valid_vocab_size,
+        )
+        if max_new_tokens == 0:
             return idx
-        return torch.cat([idx, *steps], dim=1)
+        bsz, prompt_len = idx.size()
+        out = torch.empty(
+            (bsz, prompt_len + max_new_tokens), dtype=torch.long, device=idx.device
+        )
+        out[:, :prompt_len] = idx
+        n_gen = 0
+        for tok in self.generate_stream(
+            idx,
+            max_new_tokens,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            valid_vocab_size=valid_vocab_size,
+            stop_token_id=stop_token_id,
+            seed=seed,
+        ):
+            out[:, prompt_len + n_gen] = tok
+            n_gen += 1
+        return out[:, : prompt_len + n_gen]
 
     @torch.no_grad()
     def inspect(
