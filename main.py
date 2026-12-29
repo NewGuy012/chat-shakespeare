@@ -18,7 +18,7 @@ with app.setup:
         autocast_context,
         eval_mode,
     )
-    from sample import SampleConfig, sample
+    from sample import SampleConfig, encode_prompt, sample_with_stats
     from tokenizer import load_tokenizer, prepare_tokens
     from train import ensure_checkpoint
     from visualize import (
@@ -64,7 +64,6 @@ def _(config, token_dir):
 @app.cell
 def _(checkpoint_dir, config):
     runs = list_checkpoints(config.data_path)
-    runs_by_path = {str(run["path"]): run for run in runs}
 
     def _run_label(run: dict[str, object]) -> str:
         stage = str(run.get("stage", "pretrain"))
@@ -103,18 +102,16 @@ def _(checkpoint_dir, config):
             leaderboard,
         ]
     )
-    return ckpt_picker, runs_by_path
+    return (ckpt_picker,)
 
 
 @app.cell
-def _(ckpt_picker, config, runs_by_path):
+def _(ckpt_picker, config):
     selected_ckpt = Path(str(ckpt_picker.value))
     ckpt_meta, model = load_checkpoint(selected_ckpt, device=config.device)
     active_tokenizer = load_tokenizer(
         ckpt_meta.meta_path(config.data_path, checkpoint_dir=selected_ckpt)
     )
-
-    run = runs_by_path.get(str(selected_ckpt), {})
     stage = ckpt_meta.stage
 
     def _fmt_num(val: object, fmt: str) -> str:
@@ -201,7 +198,6 @@ def _(ckpt_picker, config, runs_by_path):
             kind="info",
         )
 
-    _ = run
     mo.vstack([mo.md("### Model Overview & Training Curve"), stats, curve_view])
     return active_tokenizer, model, stage
 
@@ -345,6 +341,7 @@ def _(
 def _(
     active_tokenizer,
     config,
+    get_tab,
     lock_seed,
     max_tokens_slider,
     model,
@@ -357,42 +354,49 @@ def _(
     topp_slider,
 ):
     _ = regen_button.value
-    prompt_text = prompt_box.value or "\n"
-    top_k_val, top_p_val = sampling_limits(topk_slider, topp_slider)
-    seed_val = (
-        int(seed_num.value) if lock_seed.value and seed_num.value is not None else None
-    )
-
-    sample_cfg = SampleConfig(
-        start=prompt_text,
-        num_samples=1,
-        max_new_tokens=int(max_tokens_slider.value),
-        temperature=float(temp_slider.value),
-        top_k=top_k_val,
-        top_p=top_p_val,
-        seed=seed_val,
-        stop_on_eot=bool(stop_eot_box.value),
-    )
-
-    _gen_error: str | None = None
-    _gen_output = ""
-    _elapsed = 0.0
-    _t0 = time.perf_counter()
-    try:
-        _results = sample(
-            config, sample_cfg, model=model, tokenizer=active_tokenizer, quiet=True
+    if get_tab() != "Generate":
+        gen_result: dict[str, object] | None = None
+    else:
+        prompt_text = prompt_box.value or "\n"
+        top_k_val, top_p_val = sampling_limits(topk_slider, topp_slider)
+        seed_val = (
+            int(seed_num.value)
+            if lock_seed.value and seed_num.value is not None
+            else None
         )
-        _gen_output = _results[0] if _results else ""
-        _elapsed = max(time.perf_counter() - _t0, 1e-9)
-    except (OSError, TypeError, ValueError) as exc:
-        _gen_error = str(exc)
 
-    gen_result = {
-        "text": _gen_output,
-        "error": _gen_error,
-        "elapsed": _elapsed,
-        "max_new_tokens": None if sample_cfg.stop_on_eot else sample_cfg.max_new_tokens,
-    }
+        sample_cfg = SampleConfig(
+            start=prompt_text,
+            num_samples=1,
+            max_new_tokens=int(max_tokens_slider.value),
+            temperature=float(temp_slider.value),
+            top_k=top_k_val,
+            top_p=top_p_val,
+            seed=seed_val,
+            stop_on_eot=bool(stop_eot_box.value),
+        )
+
+        _gen_error: str | None = None
+        _gen_output = ""
+        _n_generated = 0
+        _elapsed = 0.0
+        _t0 = time.perf_counter()
+        try:
+            _results = sample_with_stats(
+                config, sample_cfg, model=model, tokenizer=active_tokenizer, quiet=True
+            )
+            if _results:
+                _gen_output, _n_generated = _results[0]
+            _elapsed = max(time.perf_counter() - _t0, 1e-9)
+        except (OSError, TypeError, ValueError) as exc:
+            _gen_error = str(exc)
+
+        gen_result = {
+            "text": _gen_output,
+            "error": _gen_error,
+            "elapsed": _elapsed,
+            "n_tokens": _n_generated,
+        }
     return (gen_result,)
 
 
@@ -400,53 +404,54 @@ def _(
 def _(
     active_tokenizer,
     config,
+    get_tab,
     model,
     prompt_box,
     temp_slider,
     topk_slider,
     topp_slider,
 ):
-    _raw_prompt = prompt_box.value or "\n"
-    _top_k_xray, _top_p_xray = sampling_limits(topk_slider, topp_slider)
+    if get_tab() != "X-Ray":
+        xray_result: dict[str, object] | None = None
+    else:
+        _raw_prompt = prompt_box.value or "\n"
+        _top_k_xray, _top_p_xray = sampling_limits(topk_slider, topp_slider)
 
-    _xray_error: str | None = None
-    _pieces: list[tuple[int, str]] = []
-    _top_tokens: list[tuple[int, float]] = []
-    _attentions: list[torch.Tensor] = []
+        _xray_error: str | None = None
+        _pieces: list[tuple[int, str]] = []
+        _top_tokens: list[tuple[int, float]] = []
+        _attentions: list[torch.Tensor] = []
 
-    try:
-        _ids = active_tokenizer.encode(_raw_prompt)
-        if not _ids:
-            raise ValueError("Prompt encoded to zero tokens")
-        _pieces = [(tid, active_tokenizer.decode([tid])) for tid in _ids]
-        _device = torch.device(config.device)
-        _idx = torch.tensor(_ids, dtype=torch.long, device=_device).unsqueeze(0)
-        with (
-            eval_mode(model),
-            torch.no_grad(),
-            autocast_context(_device, config.mixed_precision),
-        ):
-            _inspected = model.inspect(
-                _idx,
-                temperature=float(temp_slider.value),
-                top_k=_top_k_xray,
-                top_p=_top_p_xray,
-                valid_vocab_size=active_tokenizer.vocab_size,
-                top_n=10,
-                capture_attention=True,
-            )
-        _top_tokens = _inspected["top_tokens"]
-        _attentions = _inspected["attentions"]
-    except (OSError, TypeError, ValueError) as exc:
-        _xray_error = str(exc)
+        try:
+            _device = torch.device(config.device)
+            _ids, _idx = encode_prompt(active_tokenizer, _raw_prompt, _device)
+            _pieces = [(tid, active_tokenizer.decode([tid])) for tid in _ids]
+            with (
+                eval_mode(model),
+                torch.no_grad(),
+                autocast_context(_device, config.mixed_precision),
+            ):
+                _inspected = model.inspect(
+                    _idx,
+                    temperature=float(temp_slider.value),
+                    top_k=_top_k_xray,
+                    top_p=_top_p_xray,
+                    valid_vocab_size=active_tokenizer.vocab_size,
+                    top_n=10,
+                    capture_attention=True,
+                )
+            _top_tokens = _inspected["top_tokens"]
+            _attentions = _inspected["attentions"]
+        except (OSError, TypeError, ValueError) as exc:
+            _xray_error = str(exc)
 
-    xray_result = {
-        "error": _xray_error,
-        "pieces": _pieces,
-        "top_tokens": _top_tokens,
-        "attentions": _attentions,
-        "decode": active_tokenizer.decode,
-    }
+        xray_result = {
+            "error": _xray_error,
+            "pieces": _pieces,
+            "top_tokens": _top_tokens,
+            "attentions": _attentions,
+            "decode": active_tokenizer.decode,
+        }
     return (xray_result,)
 
 
@@ -459,17 +464,19 @@ def _(
     set_tab,
     xray_result,
 ):
-    if gen_result["error"] is not None:
-        _generate_tab: object = mo.callout(
+    if gen_result is None:
+        _generate_tab: object = mo.md("*Switch to Generate to run text generation.*")
+    elif gen_result["error"] is not None:
+        _generate_tab = mo.callout(
             mo.md(f"**Generation error:** {gen_result['error']}"), kind="warn"
         )
     else:
         _elapsed = float(gen_result["elapsed"])
-        _n_new = gen_result["max_new_tokens"]
+        _n_new = int(gen_result["n_tokens"])
         _timing_line = (
             f"*Generated `{_n_new}` tokens in `{_elapsed:.2f}s` (`{_n_new / _elapsed:.1f}` tok/s)*"
-            if _n_new is not None and _elapsed > 0
-            else f"*Generated in `{_elapsed:.2f}s`*"
+            if _elapsed > 0
+            else f"*Generated `{_n_new}` tokens*"
         )
         _escaped = html.escape(str(gen_result["text"]))
         _generate_tab = mo.vstack(
@@ -483,8 +490,10 @@ def _(
             ]
         )
 
-    if xray_result["error"] is not None:
-        _xray_tab: object = mo.callout(
+    if xray_result is None:
+        _xray_tab: object = mo.md("*Switch to X-Ray to inspect tokens and attention.*")
+    elif xray_result["error"] is not None:
+        _xray_tab = mo.callout(
             mo.md(f"**X-Ray error:** {xray_result['error']}"), kind="warn"
         )
     else:

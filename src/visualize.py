@@ -7,7 +7,8 @@ from typing import Any
 import altair as alt
 import torch
 
-from hyperparameters import as_float, is_int
+from checkpoint import format_leaderboard_rows
+from hyperparameters import is_int
 
 _CHIP_PALETTE = (
     ("rgba(59, 130, 246, 0.16)", "rgba(59, 130, 246, 0.45)"),
@@ -17,11 +18,6 @@ _CHIP_PALETTE = (
     ("rgba(236, 72, 153, 0.16)", "rgba(236, 72, 153, 0.45)"),
     ("rgba(14, 165, 233, 0.16)", "rgba(14, 165, 233, 0.45)"),
 )
-
-
-def _opt_round(val: object, ndigits: int) -> float | None:
-    num = as_float(val)
-    return round(num, ndigits) if num is not None else None
 
 
 def _compact_token_label(piece: str) -> str:
@@ -34,21 +30,7 @@ def _compact_token_label(piece: str) -> str:
 
 def format_leaderboard(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Format checkpoint leaderboard records into table-ready row dicts."""
-    return [
-        {
-            "Checkpoint": run["name"],
-            "Stage": run.get("stage", "pretrain"),
-            "Corpus": run["corpus"],
-            "Arch": run["arch"],
-            "Tokenizer": run["tokenizer"],
-            "Params (M)": _opt_round(run.get("params_m"), 2),
-            "Val Loss": _opt_round(run.get("val_loss"), 4),
-            "Val BPB": _opt_round(run.get("val_bpb"), 3),
-            "Reward": _opt_round(run.get("reward"), 3),
-            "Iters": run.get("max_iters"),
-        }
-        for run in runs
-    ]
+    return format_leaderboard_rows(runs)
 
 
 def _line_chart(

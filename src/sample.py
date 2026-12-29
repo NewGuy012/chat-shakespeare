@@ -9,6 +9,7 @@ import torch
 
 from checkpoint import (
     CheckpointMeta,
+    format_leaderboard_rows,
     list_checkpoints,
     load_checkpoint,
     resolve_checkpoint,
@@ -20,6 +21,7 @@ from hyperparameters import (
     TrainConfig,
     autocast_context,
     eval_mode,
+    resolve_runtime,
     validate_int_bounds,
     validate_sampling_params,
     validate_seed,
@@ -46,6 +48,18 @@ class SampleConfig:
             temperature=self.temperature, top_k=self.top_k, top_p=self.top_p
         )
         validate_seed(self.seed)
+
+
+def encode_prompt(
+    tokenizer: TextTokenizer,
+    text: str,
+    device: torch.device,
+) -> tuple[list[int], torch.Tensor]:
+    """Encode a non-empty prompt into token IDs and a (1, T) tensor on device."""
+    ids = tokenizer.encode(text)
+    if not ids:
+        raise ValueError("Prompt encoded to zero tokens")
+    return ids, torch.tensor(ids, dtype=torch.long, device=device).unsqueeze(0)
 
 
 def _prepare_generation(
@@ -79,10 +93,7 @@ def _prepare_generation(
         )
 
     eot_id = tok.eot_token_id if sample_config.stop_on_eot else None
-    start_ids = tok.encode(sample_config.start)
-    if not start_ids:
-        raise ValueError("Prompt encoded to zero tokens")
-    x = torch.tensor(start_ids, dtype=torch.long, device=device).unsqueeze(0)
+    _, x = encode_prompt(tok, sample_config.start, device)
     return device, loaded, x, tok, eot_id
 
 
@@ -135,6 +146,54 @@ def sample_stream(
             yield tail
 
 
+def sample_with_stats(
+    config: TrainConfig,
+    sample_config: SampleConfig,
+    model: GPT | None = None,
+    checkpoint_dir: Path | None = None,
+    *,
+    tokenizer: TextTokenizer | None = None,
+    quiet: bool = False,
+) -> list[tuple[str, int]]:
+    """Generate text samples and return (decoded_text, generated_token_count) pairs."""
+    if sample_config.num_samples == 0:
+        return []
+
+    device, loaded, x, tok, stop_token_id = _prepare_generation(
+        config, sample_config, model, checkpoint_dir, tokenizer=tokenizer
+    )
+    prompt_len = x.size(1)
+    if sample_config.num_samples > 1:
+        x = x.expand(sample_config.num_samples, -1)
+
+    outputs: list[tuple[str, int]] = []
+    with (
+        eval_mode(loaded),
+        torch.no_grad(),
+        autocast_context(device, config.mixed_precision),
+    ):
+        y = loaded.generate(
+            x,
+            sample_config.max_new_tokens,
+            temperature=sample_config.temperature,
+            top_k=sample_config.top_k,
+            top_p=sample_config.top_p,
+            valid_vocab_size=tok.vocab_size,
+            stop_token_id=stop_token_id,
+            seed=sample_config.seed,
+        )
+        for row in y.tolist():
+            gen_ids = row[prompt_len:]
+            if stop_token_id is not None and stop_token_id in gen_ids:
+                gen_ids = gen_ids[: gen_ids.index(stop_token_id)]
+            text = tok.decode(row[:prompt_len] + gen_ids)
+            outputs.append((text, len(gen_ids)))
+            if not quiet:
+                print(text)
+                print("---------------")
+    return outputs
+
+
 def sample(
     config: TrainConfig,
     sample_config: SampleConfig,
@@ -166,46 +225,30 @@ def sample(
             print("\n---------------")
         return [sample_config.start + "".join(chunks)]
 
-    device, loaded, x, tok, stop_token_id = _prepare_generation(
-        config, sample_config, model, checkpoint_dir, tokenizer=tokenizer
-    )
-    prompt_len = x.size(1)
-    if sample_config.num_samples > 1:
-        x = x.expand(sample_config.num_samples, -1)
-
-    outputs: list[str] = []
-    with (
-        eval_mode(loaded),
-        torch.no_grad(),
-        autocast_context(device, config.mixed_precision),
-    ):
-        y = loaded.generate(
-            x,
-            sample_config.max_new_tokens,
-            temperature=sample_config.temperature,
-            top_k=sample_config.top_k,
-            top_p=sample_config.top_p,
-            valid_vocab_size=tok.vocab_size,
-            stop_token_id=stop_token_id,
-            seed=sample_config.seed,
+    return [
+        text
+        for text, _ in sample_with_stats(
+            config,
+            sample_config,
+            model=model,
+            checkpoint_dir=checkpoint_dir,
+            tokenizer=tokenizer,
+            quiet=quiet,
         )
-        for row in y.tolist():
-            if stop_token_id is not None:
-                gen_ids = row[prompt_len:]
-                if stop_token_id in gen_ids:
-                    gen_ids = gen_ids[: gen_ids.index(stop_token_id)]
-                row = row[:prompt_len] + gen_ids
-            text = tok.decode(row)
-            outputs.append(text)
-            if not quiet:
-                print(text)
-                print("---------------")
-    return outputs
+    ]
+
+
+def _fmt_opt(val: object, fmt: str, suffix: str = "") -> str:
+    return f"{val:{fmt}}{suffix}" if isinstance(val, (int, float)) else "-"
+
+
+def _truncate(text: str, limit: int) -> str:
+    return text[: limit - 3] + "..." if len(text) > limit else text
 
 
 def _print_leaderboard(data_path: Path) -> None:
-    runs = list_checkpoints(data_path)
-    if not runs:
+    rows = format_leaderboard_rows(list_checkpoints(data_path))
+    if not rows:
         print(f"No checkpoints found in {data_path / 'checkpoints'}")
         return
     header = (
@@ -214,21 +257,17 @@ def _print_leaderboard(data_path: Path) -> None:
     )
     print(header)
     print("-" * len(header))
-    for idx, run in enumerate(runs, start=1):
-        params_s = f"{run['params_m']:.2f}M" if run["params_m"] is not None else "-"
-        val_s = f"{run['val_loss']:.4f}" if run["val_loss"] is not None else "-"
-        bpb_s = f"{run['val_bpb']:.3f}" if run["val_bpb"] is not None else "-"
-        rew_s = f"{run['reward']:.3f}" if run.get("reward") is not None else "-"
-        name = run["name"]
-        if len(name) > 40:
-            name = name[:37] + "..."
-        corpus = run["corpus"]
-        if len(corpus) > 16:
-            corpus = corpus[:13] + "..."
-        stage = str(run.get("stage", "pretrain"))[:8]
+    for idx, row in enumerate(rows, start=1):
+        params_s = _fmt_opt(row["Params (M)"], ".2f", "M")
+        val_s = _fmt_opt(row["Val Loss"], ".4f")
+        bpb_s = _fmt_opt(row["Val BPB"], ".3f")
+        rew_s = _fmt_opt(row["Reward"], ".3f")
+        iters_s = str(row["Iters"]) if row["Iters"] is not None else "-"
         print(
-            f"{idx:>2}  {name:<40} {stage:<8} {corpus:<16} {run['arch']:<6} "
-            f"{run['tokenizer']:<8} {params_s:>7} {val_s:>8} {bpb_s:>7} {rew_s:>7} {run['max_iters']:>6}"
+            f"{idx:>2}  {_truncate(str(row['Checkpoint']), 40):<40} "
+            f"{str(row['Stage'])[:8]:<8} {_truncate(str(row['Corpus']), 16):<16} "
+            f"{row['Arch']!s:<6} {row['Tokenizer']!s:<8} {params_s:>7} "
+            f"{val_s:>8} {bpb_s:>7} {rew_s:>7} {iters_s:>6}"
         )
 
 
@@ -341,15 +380,22 @@ def main() -> None:
         _print_leaderboard(args.data_path)
         return
 
-    run_cfg = TrainConfig.auto(device=args.device, data_path=args.data_path)
     try:
-        if args.checkpoint is None and stage_checkpoint_ready(
-            run_cfg.checkpoint_dir, "pretrain", run_cfg.fingerprint()
-        ):
-            ckpt_dir = run_cfg.checkpoint_dir
+        if args.checkpoint is None:
+            run_cfg = TrainConfig.auto(device=args.device, data_path=args.data_path)
+            if stage_checkpoint_ready(
+                run_cfg.checkpoint_dir, "pretrain", run_cfg.fingerprint()
+            ):
+                ckpt_dir = run_cfg.checkpoint_dir
+            else:
+                ckpt_dir = resolve_checkpoint(None, args.data_path)
         else:
+            dev, mp = resolve_runtime(args.device, None)
+            run_cfg = TrainConfig(
+                data_path=args.data_path, device=dev, mixed_precision=mp
+            )
             ckpt_dir = resolve_checkpoint(args.checkpoint, args.data_path)
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, ValueError) as exc:
         parser.error(str(exc))
 
     top_k = None if args.top_k == 0 else args.top_k
