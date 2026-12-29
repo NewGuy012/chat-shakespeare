@@ -6,7 +6,7 @@ import json
 import re
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -14,11 +14,15 @@ import torch
 from accelerate import Accelerator
 from accelerate.utils import set_seed
 
+from checkpoint import (
+    CheckpointMeta,
+    load_checkpoint,
+    resolve_checkpoint,
+    stage_checkpoint_ready,
+)
 from hyperparameters import (
     _DEFAULT_ROOT,
-    SPEAKER_LEAK_RE,
     VALID_DEVICES,
-    TrainConfig,
     autocast_context,
     eval_mode,
     file_sha256,
@@ -32,24 +36,19 @@ from hyperparameters import (
     validate_seed,
 )
 from model import GPT
-from tokenizer import (
-    TextTokenizer,
-    download,
-    load_tokenizer,
-    resolve_meta_path,
-    split_texts,
-)
+from tokenizer import TextTokenizer, download, load_tokenizer, split_texts
 from train import (
+    EarlyStopper,
     build_accelerator,
+    evaluate_loss,
     get_lr,
-    load_checkpoint,
     log_message,
-    resolve_checkpoint,
-    save_checkpoint,
-    stage_checkpoint_ready,
+    run_optimizer_step,
+    save_stage_checkpoint,
     sync_device,
 )
 
+SPEAKER_LEAK_RE = re.compile(r"\n[A-Z][A-Za-z0-9 .\-]{0,30}:\n")
 _SPEAKER_BLOCK_RE = re.compile(r"^([A-Z][A-Za-z0-9 .\-]{0,30}):\n(.+)$", re.DOTALL)
 
 
@@ -64,12 +63,13 @@ class SFTConfig:
     batch_size: int = 16
     gradient_accumulation_steps: int = 1
     learning_rate: float = 2e-4
-    min_lr: float = 2e-5
-    warmup_iters: int = 20
+    min_lr: float | None = None
+    warmup_iters: int | None = None
     lr_decay_iters: int | None = None
     weight_decay: float = 0.01
     grad_clip: float = 1.0
     dropout: float = 0.1
+    early_stopping_patience: int = 0
     eval_iters: int = 10
     log_iters: int = 50
     eval_samples: int = 16
@@ -87,8 +87,6 @@ class SFTConfig:
         self.device, self.mixed_precision = resolve_runtime(
             self.device, self.mixed_precision
         )
-        if self.lr_decay_iters is None:
-            self.lr_decay_iters = self.max_iters
         validate_int_bounds(
             self,
             (
@@ -102,9 +100,20 @@ class SFTConfig:
                         "log_iters",
                     ),
                 ),
-                (0, ("warmup_iters", "lr_decay_iters", "eval_samples")),
+                (0, ("eval_samples", "early_stopping_patience")),
             ),
         )
+        lr = validate_float(
+            "learning_rate", self.learning_rate, min_val=0.0, min_inclusive=False
+        )
+        if self.min_lr is None:
+            self.min_lr = lr * 0.1
+        if self.warmup_iters is None:
+            self.warmup_iters = min(20, max(1, self.max_iters // 10))
+        if self.lr_decay_iters is None:
+            self.lr_decay_iters = self.max_iters
+
+        validate_int_bounds(self, ((0, ("warmup_iters", "lr_decay_iters")),))
         validate_seed(self.seed)
         validate_optim_params(
             learning_rate=self.learning_rate,
@@ -116,29 +125,30 @@ class SFTConfig:
 
     def fingerprint(self) -> str:
         parent_cfg = read_json(Path(self.init_from) / "config.json") or {}
-        return hash_payload(
-            {
-                "stage": "sft",
-                "parent": parent_cfg.get("fingerprint") or Path(self.init_from).name,
-                "data": (
-                    file_sha256(self.data_file)
-                    if self.data_file is not None
-                    else "tiny-shakespeare-dialogue"
-                ),
-                "max_iters": int(self.max_iters),
-                "batch_size": int(self.batch_size),
-                "gradient_accumulation_steps": int(self.gradient_accumulation_steps),
-                "learning_rate": float(self.learning_rate),
-                "min_lr": float(self.min_lr),
-                "warmup_iters": int(self.warmup_iters),
-                "lr_decay_iters": int(self.lr_decay_iters or 0),
-                "weight_decay": float(self.weight_decay),
-                "grad_clip": float(self.grad_clip),
-                "dropout": float(self.dropout),
-                "mixed_precision": self.mixed_precision,
-                "seed": None if self.seed is None else int(self.seed),
-            }
-        )
+        payload: dict[str, Any] = {
+            "stage": "sft",
+            "parent": parent_cfg.get("fingerprint") or Path(self.init_from).name,
+            "data": (
+                file_sha256(self.data_file)
+                if self.data_file is not None
+                else "tiny-shakespeare-dialogue"
+            ),
+            "max_iters": int(self.max_iters),
+            "batch_size": int(self.batch_size),
+            "gradient_accumulation_steps": int(self.gradient_accumulation_steps),
+            "learning_rate": float(self.learning_rate),
+            "min_lr": float(self.min_lr or 0.0),
+            "warmup_iters": int(self.warmup_iters or 0),
+            "lr_decay_iters": int(self.lr_decay_iters or 0),
+            "weight_decay": float(self.weight_decay),
+            "grad_clip": float(self.grad_clip),
+            "dropout": float(self.dropout),
+            "mixed_precision": self.mixed_precision,
+            "seed": None if self.seed is None else int(self.seed),
+        }
+        if self.early_stopping_patience > 0:
+            payload["early_stopping_patience"] = int(self.early_stopping_patience)
+        return hash_payload(payload)
 
     @property
     def checkpoint_dir(self) -> Path:
@@ -276,70 +286,30 @@ def sample_sft_batch(
     return x_batch.to(device), y_batch.to(device)
 
 
-@torch.no_grad()
-def _estimate_sft_loss(
-    sft_cfg: SFTConfig,
-    accelerator: Accelerator,
-    model: torch.nn.Module,
-    splits: dict[str, list[tuple[list[int], list[int]]]],
-    pad_id: int,
-) -> dict[str, float]:
-    out: dict[str, float] = {}
-    with eval_mode(model):
-        for split_name, examples in splits.items():
-            eval_gen = (
-                torch.Generator().manual_seed(
-                    sft_cfg.seed + accelerator.process_index * 1000
-                )
-                if sft_cfg.seed is not None
-                else None
-            )
-            losses: list[torch.Tensor] = []
-            for _ in range(sft_cfg.eval_iters):
-                x, y = sample_sft_batch(
-                    examples,
-                    sft_cfg.batch_size,
-                    pad_id,
-                    accelerator.device,
-                    generator=eval_gen,
-                )
-                with accelerator.autocast():
-                    _, loss = model(x, y, return_logits=False)
-                losses.append(loss.detach())
-            mean_loss = torch.stack(losses).mean()
-            out[split_name] = float(
-                accelerator.reduce(mean_loss, reduction="mean").item()
-            )
-    return out
-
-
 def load_eot_stage(
     init_from: str,
     data_path: Path,
     dropout: float,
     stage_name: str,
-) -> tuple[TrainConfig, GPT, TextTokenizer, int]:
+) -> tuple[CheckpointMeta, GPT, TextTokenizer, int]:
     """Load checkpoint, resolve tokenizer, and require <|endoftext|> support."""
     ckpt_dir = Path(init_from)
-    ckpt_cfg, model = load_checkpoint(ckpt_dir, dropout=dropout)
-    meta_path = resolve_meta_path(ckpt_cfg, data_path=data_path)
-    tok = load_tokenizer(meta_path)
+    ckpt_meta, model = load_checkpoint(ckpt_dir, dropout=dropout)
+    tok = load_tokenizer(ckpt_meta.meta_path(data_path, checkpoint_dir=ckpt_dir))
     if tok.eot_token_id is None:
         raise ValueError(
             f"{stage_name} requires a tokenizer with <|endoftext|> ('bpe' or 'gpt2'); "
-            f"checkpoint {ckpt_dir} uses {ckpt_cfg.tokenizer!r}"
+            f"checkpoint {ckpt_dir} uses {ckpt_meta.tokenizer!r}"
         )
-    return ckpt_cfg, model, tok, tok.eot_token_id
+    return ckpt_meta, model, tok, tok.eot_token_id
 
 
 @torch.no_grad()
 def generate_eval_completions(
     model: GPT,
     prompts: list[str],
-    encode: Callable[[str], list[int]],
-    decode: Callable[[list[int]], str],
+    tok: TextTokenizer,
     eot_id: int,
-    tok_vocab_size: int,
     device: torch.device,
     mixed_precision: str,
     *,
@@ -355,7 +325,7 @@ def generate_eval_completions(
     results: list[tuple[str, bool]] = []
     with eval_mode(model), autocast_context(device, mixed_precision):
         for offset, prompt in enumerate(prompts):
-            p_ids = encode(prompt)[-prompt_limit:]
+            p_ids = tok.encode(prompt)[-prompt_limit:]
             if not p_ids:
                 continue
             x = torch.tensor(p_ids, dtype=torch.long, device=device).unsqueeze(0)
@@ -364,12 +334,12 @@ def generate_eval_completions(
                 max_new_tokens,
                 temperature=temperature,
                 top_k=top_k,
-                valid_vocab_size=tok_vocab_size,
+                valid_vocab_size=tok.vocab_size,
                 stop_token_id=eot_id,
                 seed=seed + offset,
             )
             gen_ids = out[0, x.size(1) :].tolist()
-            results.append((decode(gen_ids), 0 < len(gen_ids) < max_new_tokens))
+            results.append((tok.decode(gen_ids), 0 < len(gen_ids) < max_new_tokens))
     return results
 
 
@@ -377,10 +347,8 @@ def generate_eval_completions(
 def evaluate_turn_metrics(
     model: GPT,
     prompts: list[str],
-    encode: Callable[[str], list[int]],
-    decode: Callable[[list[int]], str],
+    tok: TextTokenizer,
     eot_id: int,
-    tok_vocab_size: int,
     device: torch.device,
     mixed_precision: str,
     max_new_tokens: int = 64,
@@ -390,10 +358,8 @@ def evaluate_turn_metrics(
     completions = generate_eval_completions(
         model,
         prompts,
-        encode,
-        decode,
+        tok,
         eot_id,
-        tok_vocab_size,
         device,
         mixed_precision,
         max_new_tokens=max_new_tokens,
@@ -411,60 +377,42 @@ def evaluate_turn_metrics(
     return {"clean_stop_rate": clean_stops / n, "no_leak_rate": no_leaks / n}
 
 
-def _build_train_view(ckpt_cfg: TrainConfig, sft_cfg: SFTConfig) -> TrainConfig:
-    if (
-        sft_cfg.device is None
-        or sft_cfg.mixed_precision is None
-        or sft_cfg.lr_decay_iters is None
-    ):
-        raise ValueError("SFTConfig runtime fields must be initialized")
-    return replace(
-        ckpt_cfg,
-        data_path=sft_cfg.data_path,
-        init_from=Path(sft_cfg.init_from).name,
-        batch_size=sft_cfg.batch_size,
-        gradient_accumulation_steps=sft_cfg.gradient_accumulation_steps,
-        learning_rate=sft_cfg.learning_rate,
-        min_lr=sft_cfg.min_lr,
-        warmup_iters=sft_cfg.warmup_iters,
-        lr_decay_iters=sft_cfg.lr_decay_iters,
-        max_iters=sft_cfg.max_iters,
-        weight_decay=sft_cfg.weight_decay,
-        grad_clip=sft_cfg.grad_clip,
-        dropout=sft_cfg.dropout,
-        eval_iters=sft_cfg.eval_iters,
-        log_iters=sft_cfg.log_iters,
-        device=sft_cfg.device,
-        mixed_precision=sft_cfg.mixed_precision,
-        compile=False,
-        seed=sft_cfg.seed,
-    )
-
-
 def train_sft(
     sft_cfg: SFTConfig,
     accelerator: Accelerator | None = None,
 ) -> tuple[
     Accelerator,
     torch.nn.Module,
-    TrainConfig,
+    CheckpointMeta,
     dict[str, float],
     dict[str, float],
     list[dict[str, float | int]],
 ]:
     """Run Stage 2 SFT on a pretrained checkpoint and return trained artifacts."""
-    ckpt_cfg, model, tok, eot_id = load_eot_stage(
+    if (
+        sft_cfg.device is None
+        or sft_cfg.mixed_precision is None
+        or sft_cfg.min_lr is None
+        or sft_cfg.warmup_iters is None
+        or sft_cfg.lr_decay_iters is None
+    ):
+        raise ValueError("SFTConfig fields must be initialized")
+
+    ckpt_meta, model, tok, eot_id = load_eot_stage(
         sft_cfg.init_from, sft_cfg.data_path, sft_cfg.dropout, "Stage 2 SFT"
     )
-    train_view = _build_train_view(ckpt_cfg, sft_cfg)
-    accelerator = accelerator or build_accelerator(train_view)
+    acc = accelerator or build_accelerator(
+        device=sft_cfg.device,
+        mixed_precision=sft_cfg.mixed_precision,
+        gradient_accumulation_steps=sft_cfg.gradient_accumulation_steps,
+    )
     if sft_cfg.seed is not None:
         set_seed(sft_cfg.seed)
 
     if sft_cfg.data_file is not None:
         raw_splits = load_jsonl_pairs(sft_cfg.data_file)
     else:
-        raw_ds = download(train_view.download_path, accelerator=accelerator)
+        raw_ds = download(sft_cfg.data_path / "download", accelerator=acc)
         raw_splits = extract_dialogue_pairs(raw_ds)
 
     encoded_splits = {
@@ -476,76 +424,95 @@ def train_sft(
     optimizer = model.configure_optimizers(
         sft_cfg.weight_decay, sft_cfg.learning_rate, (0.9, 0.99)
     )
-    accelerator.print(
-        f"\nSFT on {accelerator.device} from {Path(sft_cfg.init_from).name} "
+    acc.print(
+        f"\nSFT on {acc.device} from {Path(sft_cfg.init_from).name} "
         f"(train_pairs={len(encoded_splits['train']):,}, val_pairs={len(encoded_splits['val']):,}, "
-        f"mixed_precision={accelerator.mixed_precision})"
+        f"mixed_precision={acc.mixed_precision})"
     )
-    model, optimizer = accelerator.prepare(model, optimizer)
-    unwrapped_base = accelerator.unwrap_model(model, keep_torch_compile=False)
+    model, optimizer = acc.prepare(model, optimizer)
+    unwrapped_base = acc.unwrap_model(model, keep_torch_compile=False)
     if not isinstance(unwrapped_base, GPT):
         raise TypeError(f"Expected GPT model, got {type(unwrapped_base).__name__}")
 
     train_gen = (
-        torch.Generator().manual_seed(sft_cfg.seed + accelerator.process_index * 1000)
+        torch.Generator().manual_seed(sft_cfg.seed + acc.process_index * 1000)
         if sft_cfg.seed is not None
         else None
     )
 
-    losses: dict[str, float] = {}
-    metrics: dict[str, float] = {}
-    history: list[dict[str, float | int]] = []
-    norm_tensor: torch.Tensor | None = None
-    model.train()
-    sync_device(accelerator.device)
-    t_log = time.perf_counter()
-
-    for iter_num in range(sft_cfg.max_iters):
-        x, y = sample_sft_batch(
+    def _next_train_batch() -> tuple[torch.Tensor, torch.Tensor]:
+        return sample_sft_batch(
             encoded_splits["train"],
             sft_cfg.batch_size,
             eot_id,
-            accelerator.device,
+            acc.device,
             generator=train_gen,
         )
-        with accelerator.accumulate(model):
-            with accelerator.autocast():
-                _, loss = model(x, y, return_logits=False)
-            accelerator.backward(loss)
 
-            if accelerator.sync_gradients:
-                if sft_cfg.grad_clip > 0:
-                    norm_tensor = accelerator.clip_grad_norm_(
-                        model.parameters(), sft_cfg.grad_clip
-                    )
-                lr = get_lr(train_view, iter_num)
-                for group in optimizer.param_groups:
-                    group["lr"] = lr
-            optimizer.step()
-            optimizer.zero_grad(set_to_none=True)
+    def _eval_split(examples: list[tuple[list[int], list[int]]]) -> float:
+        eval_gen = (
+            torch.Generator().manual_seed(sft_cfg.seed + acc.process_index * 1000)
+            if sft_cfg.seed is not None
+            else None
+        )
+        batches = (
+            sample_sft_batch(
+                examples,
+                sft_cfg.batch_size,
+                eot_id,
+                acc.device,
+                generator=eval_gen,
+            )
+            for _ in range(sft_cfg.eval_iters)
+        )
+        return evaluate_loss(acc, model, batches)
+
+    losses: dict[str, float] = {}
+    metrics: dict[str, float] = {}
+    history: list[dict[str, float | int]] = []
+    stopper = EarlyStopper(sft_cfg.early_stopping_patience)
+    model.train()
+    sync_device(acc.device)
+    t_log = time.perf_counter()
+
+    for iter_num in range(sft_cfg.max_iters):
+        lr = get_lr(
+            iter_num,
+            learning_rate=sft_cfg.learning_rate,
+            min_lr=sft_cfg.min_lr,
+            warmup_iters=sft_cfg.warmup_iters,
+            lr_decay_iters=sft_cfg.lr_decay_iters,
+        )
+        norm = run_optimizer_step(
+            acc,
+            model,
+            optimizer,
+            _next_train_batch,
+            grad_accum=sft_cfg.gradient_accumulation_steps,
+            grad_clip=sft_cfg.grad_clip,
+            lr=lr,
+        )
 
         if iter_num % sft_cfg.log_iters == 0 or iter_num == sft_cfg.max_iters - 1:
-            sync_device(accelerator.device)
-            losses = _estimate_sft_loss(
-                sft_cfg, accelerator, model, encoded_splits, eot_id
-            )
-            norm = float(norm_tensor.item()) if norm_tensor is not None else 0.0
+            sync_device(acc.device)
+            losses = {
+                split_name: _eval_split(examples)
+                for split_name, examples in encoded_splits.items()
+            }
             turn_metrics: dict[str, float] = {}
             turn_msg = ""
             if (
-                accelerator.is_main_process
+                acc.is_main_process
                 and eval_prompts
                 and (iter_num == 0 or iter_num == sft_cfg.max_iters - 1)
             ):
                 turn_metrics = evaluate_turn_metrics(
                     unwrapped_base,
                     eval_prompts,
-                    tok.encode,
-                    tok.decode,
+                    tok,
                     eot_id,
-                    tok.vocab_size,
-                    accelerator.device,
-                    train_view.mixed_precision,
+                    acc.device,
+                    sft_cfg.mixed_precision,
                     seed=sft_cfg.seed if sft_cfg.seed is not None else 42,
                 )
                 if turn_metrics:
@@ -555,24 +522,49 @@ def train_sft(
                         f"no_leak {turn_metrics['no_leak_rate']:.0%}"
                     )
             dt = max(time.perf_counter() - t_log, 1e-9)
-            accelerator.print(
+            acc.print(
                 f"\tSFT Step {iter_num}: train loss {losses['train']:.4f}, "
                 f"val loss {losses['val']:.4f}{turn_msg}, norm {norm:.4f} ({dt:.1f}s)"
             )
-            if accelerator.is_main_process:
-                entry: dict[str, float | int] = {
-                    "step": iter_num,
-                    "train_loss": losses["train"],
-                    "val_loss": losses["val"],
-                    "lr": get_lr(train_view, iter_num),
-                    "grad_norm": norm,
-                    **turn_metrics,
-                }
-                history.append(entry)
-            sync_device(accelerator.device)
+            if acc.is_main_process:
+                history.append(
+                    {
+                        "step": iter_num,
+                        "train_loss": losses["train"],
+                        "val_loss": losses["val"],
+                        "lr": lr,
+                        "grad_norm": norm,
+                        **turn_metrics,
+                    }
+                )
+
+            if stopper.update(losses["val"], losses, acc, model):
+                acc.print(
+                    f"\tSFT early stopping at step {iter_num} "
+                    f"(best val loss {stopper.best_val:.4f})."
+                )
+                break
+
+            sync_device(acc.device)
             t_log = time.perf_counter()
 
-    return accelerator, model, train_view, losses, metrics, history
+    losses = stopper.restore(acc, model, losses)
+    if (
+        stopper.best_state is not None
+        and not stopper.improved_last
+        and acc.is_main_process
+        and eval_prompts
+    ):
+        metrics = evaluate_turn_metrics(
+            unwrapped_base,
+            eval_prompts,
+            tok,
+            eot_id,
+            acc.device,
+            sft_cfg.mixed_precision,
+            seed=sft_cfg.seed if sft_cfg.seed is not None else 42,
+        )
+    return acc, model, ckpt_meta, losses, metrics, history
 
 
 def sft_checkpoint_ready(sft_cfg: SFTConfig) -> bool:
@@ -591,23 +583,27 @@ def ensure_sft_checkpoint(
         )
         return sft_cfg.checkpoint_dir
 
-    acc, model, train_view, losses, metrics, history = train_sft(
+    acc, model, parent_meta, losses, metrics, history = train_sft(
         sft_cfg, accelerator=accelerator
     )
-    return save_checkpoint(
-        train_view,
-        acc,
-        model,
+    unwrapped = acc.unwrap_model(model, keep_torch_compile=False)
+    if not isinstance(unwrapped, GPT):
+        raise TypeError(f"Expected GPT model, got {type(unwrapped).__name__}")
+    meta = CheckpointMeta(
+        stage="sft",
+        fingerprint=sft_cfg.fingerprint(),
+        init_from=sft_cfg.init_from,
+        tokenizer=parent_meta.tokenizer,
+        token_vocab_size=parent_meta.token_vocab_size,
+        corpus_id=parent_meta.corpus_id,
+        model=unwrapped.config,
+        num_params=unwrapped.get_num_params(),
+        config=sft_cfg.to_dict(),
         losses=losses,
-        checkpoint_dir=sft_cfg.checkpoint_dir,
+        metrics=metrics,
         history=history,
-        extra_meta={
-            "stage": "sft",
-            "fingerprint": sft_cfg.fingerprint(),
-            "metrics": metrics,
-            "sft_config": sft_cfg.to_dict(),
-        },
     )
+    return save_stage_checkpoint(acc, model, sft_cfg.checkpoint_dir, meta)
 
 
 def main() -> None:
@@ -620,6 +616,9 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--lr", type=float, default=2e-4)
+    parser.add_argument(
+        "--early-stopping", dest="early_stopping_patience", type=int, default=0
+    )
     parser.add_argument("--log-iters", type=int, default=50)
     parser.add_argument("--eval-iters", type=int, default=10)
     parser.add_argument("--eval-samples", type=int, default=16)
@@ -640,8 +639,7 @@ def main() -> None:
             batch_size=args.batch_size,
             gradient_accumulation_steps=args.grad_accum,
             learning_rate=args.lr,
-            min_lr=args.lr * 0.1,
-            warmup_iters=min(20, max(1, args.max_iters // 10)),
+            early_stopping_patience=args.early_stopping_patience,
             log_iters=args.log_iters,
             eval_iters=args.eval_iters,
             eval_samples=args.eval_samples,

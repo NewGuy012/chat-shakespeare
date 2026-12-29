@@ -5,7 +5,7 @@ import copy
 import re
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -14,11 +14,14 @@ from accelerate import Accelerator
 from accelerate.utils import set_seed
 from torch.nn import functional as F
 
+from checkpoint import (
+    CheckpointMeta,
+    resolve_checkpoint,
+    stage_checkpoint_ready,
+)
 from hyperparameters import (
     _DEFAULT_ROOT,
-    SPEAKER_LEAK_RE,
     VALID_DEVICES,
-    TrainConfig,
     hash_payload,
     read_json,
     resolve_runtime,
@@ -30,14 +33,17 @@ from hyperparameters import (
     validate_seed,
 )
 from model import GPT
-from sft import extract_dialogue_pairs, generate_eval_completions, load_eot_stage
-from tokenizer import download
+from sft import (
+    SPEAKER_LEAK_RE,
+    extract_dialogue_pairs,
+    generate_eval_completions,
+    load_eot_stage,
+)
+from tokenizer import TextTokenizer, download
 from train import (
     build_accelerator,
     log_message,
-    resolve_checkpoint,
-    save_checkpoint,
-    stage_checkpoint_ready,
+    save_stage_checkpoint,
     sync_device,
 )
 
@@ -52,6 +58,7 @@ class RLConfig:
     init_from: str
     data_path: Path = field(default_factory=lambda: _DEFAULT_ROOT / "data")
     max_iters: int = 100
+    prompts_per_step: int = 4
     group_size: int = 8
     max_new_tokens: int = 48
     temperature: float = 0.9
@@ -73,7 +80,7 @@ class RLConfig:
         validate_int_bounds(
             self,
             (
-                (1, ("max_iters", "log_iters")),
+                (1, ("max_iters", "prompts_per_step", "log_iters")),
                 (2, ("group_size", "max_new_tokens")),
                 (0, ("eval_prompts",)),
             ),
@@ -94,6 +101,7 @@ class RLConfig:
                 "stage": "rl",
                 "parent": parent_cfg.get("fingerprint") or Path(self.init_from).name,
                 "max_iters": int(self.max_iters),
+                "prompts_per_step": int(self.prompts_per_step),
                 "group_size": int(self.group_size),
                 "max_new_tokens": int(self.max_new_tokens),
                 "temperature": float(self.temperature),
@@ -268,14 +276,22 @@ def _decode_and_mask_rollouts(
     return mask, scores
 
 
+def _aggregate_couplet_scores(scored: list[dict[str, float]]) -> dict[str, float]:
+    n = len(scored)
+    return {
+        "reward": sum(s["reward"] for s in scored) / n,
+        "clean_stop_rate": sum(s["clean_stop"] for s in scored) / n,
+        "two_line_rate": sum(s["two_line"] for s in scored) / n,
+        "rhyme_rate": sum(s["rhyme"] for s in scored) / n,
+    }
+
+
 @torch.no_grad()
 def evaluate_couplet_metrics(
     model: GPT,
     prompts: list[str],
-    encode: Callable[[str], list[int]],
-    decode: Callable[[list[int]], str],
+    tok: TextTokenizer,
     eot_id: int,
-    tok_vocab_size: int,
     rl_cfg: RLConfig,
     device: torch.device,
 ) -> dict[str, float]:
@@ -285,10 +301,8 @@ def evaluate_couplet_metrics(
     completions = generate_eval_completions(
         model,
         prompts,
-        encode,
-        decode,
+        tok,
         eot_id,
-        tok_vocab_size,
         device,
         rl_cfg.mixed_precision,
         max_new_tokens=rl_cfg.max_new_tokens,
@@ -298,42 +312,8 @@ def evaluate_couplet_metrics(
     )
     if not completions:
         return {}
-    totals = {"reward": 0.0, "clean_stop": 0.0, "two_line": 0.0, "rhyme": 0.0}
-    for text, stopped_cleanly in completions:
-        res = score_couplet(text, stopped_cleanly)
-        for k in totals:
-            totals[k] += res[k]
-    n = len(completions)
-    return {
-        "reward": totals["reward"] / n,
-        "clean_stop_rate": totals["clean_stop"] / n,
-        "two_line_rate": totals["two_line"] / n,
-        "rhyme_rate": totals["rhyme"] / n,
-    }
-
-
-def _build_rl_train_view(ckpt_cfg: TrainConfig, rl_cfg: RLConfig) -> TrainConfig:
-    if rl_cfg.device is None or rl_cfg.mixed_precision is None:
-        raise ValueError("RLConfig runtime fields must be initialized")
-    return replace(
-        ckpt_cfg,
-        data_path=rl_cfg.data_path,
-        init_from=Path(rl_cfg.init_from).name,
-        batch_size=rl_cfg.group_size,
-        gradient_accumulation_steps=1,
-        learning_rate=rl_cfg.learning_rate,
-        min_lr=rl_cfg.learning_rate,
-        warmup_iters=0,
-        lr_decay_iters=0,
-        max_iters=rl_cfg.max_iters,
-        weight_decay=0.0,
-        grad_clip=rl_cfg.grad_clip,
-        dropout=0.0,
-        log_iters=rl_cfg.log_iters,
-        device=rl_cfg.device,
-        mixed_precision=rl_cfg.mixed_precision,
-        compile=False,
-        seed=rl_cfg.seed,
+    return _aggregate_couplet_scores(
+        [score_couplet(text, stopped) for text, stopped in completions]
     )
 
 
@@ -343,12 +323,15 @@ def train_rl(
 ) -> tuple[
     Accelerator,
     torch.nn.Module,
-    TrainConfig,
+    CheckpointMeta,
     dict[str, float],
     list[dict[str, float | int]],
 ]:
     """Run Stage 3 verifiable-reward mini-GRPO and return trained artifacts."""
-    ckpt_cfg, model, tok, eot_id = load_eot_stage(
+    if rl_cfg.device is None or rl_cfg.mixed_precision is None:
+        raise ValueError("RLConfig runtime fields must be initialized")
+
+    ckpt_meta, model, tok, eot_id = load_eot_stage(
         rl_cfg.init_from, rl_cfg.data_path, 0.0, "Stage 3 RL"
     )
     if rl_cfg.max_new_tokens >= model.config.block_size:
@@ -356,12 +339,15 @@ def train_rl(
             f"max_new_tokens ({rl_cfg.max_new_tokens}) must be < model block_size ({model.config.block_size})"
         )
 
-    train_view = _build_rl_train_view(ckpt_cfg, rl_cfg)
-    accelerator = accelerator or build_accelerator(train_view)
+    accelerator = accelerator or build_accelerator(
+        device=rl_cfg.device,
+        mixed_precision=rl_cfg.mixed_precision,
+        gradient_accumulation_steps=rl_cfg.prompts_per_step,
+    )
     if rl_cfg.seed is not None:
         set_seed(rl_cfg.seed)
 
-    raw_ds = download(train_view.download_path, accelerator=accelerator)
+    raw_ds = download(rl_cfg.data_path / "download", accelerator=accelerator)
     dialogue = extract_dialogue_pairs(raw_ds)
     prompt_limit = max(1, model.config.block_size - rl_cfg.max_new_tokens)
     train_prompts = [
@@ -380,7 +366,7 @@ def train_rl(
     optimizer = model.configure_optimizers(0.0, rl_cfg.learning_rate, (0.9, 0.99))
     accelerator.print(
         f"\nRL (mini-GRPO) on {accelerator.device} from {Path(rl_cfg.init_from).name} "
-        f"(cues={len(train_prompts):,}, G={rl_cfg.group_size}, "
+        f"(cues={len(train_prompts):,}, P={rl_cfg.prompts_per_step}, G={rl_cfg.group_size}, "
         f"kl_coef={rl_cfg.kl_coef}, mixed_precision={accelerator.mixed_precision})"
     )
     model, optimizer = accelerator.prepare(model, optimizer)
@@ -397,91 +383,86 @@ def train_rl(
 
     metrics: dict[str, float] = {}
     history: list[dict[str, float | int]] = []
-    norm_tensor: torch.Tensor | None = None
     sync_device(accelerator.device)
     t_log = time.perf_counter()
 
     for iter_num in range(rl_cfg.max_iters):
-        p_idx = int(
-            torch.randint(0, len(train_prompts), (1,), generator=prompt_gen).item()
-        )
-        p_ids = train_prompts[p_idx]
-        prompt_t = torch.tensor(
-            p_ids, dtype=torch.long, device=accelerator.device
-        ).unsqueeze(0)
-        prompt_batch = prompt_t.expand(rl_cfg.group_size, -1)
-        prompt_len = prompt_t.size(1)
+        norm_tensor: torch.Tensor | None = None
+        step_kls: list[float] = []
+        step_scored: list[dict[str, float]] = []
 
-        rollout_seed = (
-            rl_cfg.seed + iter_num * 100 + accelerator.process_index
-            if rl_cfg.seed is not None
-            else None
-        )
-        with torch.no_grad(), accelerator.autocast():
-            rollouts = unwrapped.generate(
-                prompt_batch,
-                rl_cfg.max_new_tokens,
-                temperature=rl_cfg.temperature,
-                top_k=rl_cfg.top_k,
-                valid_vocab_size=tok.vocab_size,
-                stop_token_id=eot_id,
-                seed=rollout_seed,
+        for micro_idx in range(rl_cfg.prompts_per_step):
+            p_idx = int(
+                torch.randint(0, len(train_prompts), (1,), generator=prompt_gen).item()
+            )
+            prompt_t = torch.tensor(
+                train_prompts[p_idx], dtype=torch.long, device=accelerator.device
+            ).unsqueeze(0)
+            prompt_batch = prompt_t.expand(rl_cfg.group_size, -1)
+            prompt_len = prompt_t.size(1)
+
+            rollout_seed = (
+                rl_cfg.seed
+                + (iter_num * rl_cfg.prompts_per_step + micro_idx) * 1000
+                + accelerator.process_index
+                if rl_cfg.seed is not None
+                else None
+            )
+            with torch.no_grad(), accelerator.autocast():
+                rollouts = unwrapped.generate(
+                    prompt_batch,
+                    rl_cfg.max_new_tokens,
+                    temperature=rl_cfg.temperature,
+                    top_k=rl_cfg.top_k,
+                    valid_vocab_size=tok.vocab_size,
+                    stop_token_id=eot_id,
+                    seed=rollout_seed,
+                )
+
+            gen = rollouts[:, prompt_len:]
+            x_seq = rollouts[:, :-1].contiguous()
+            y_seq = rollouts[:, 1:].contiguous()
+            start_pos = prompt_len - 1
+            mask, scored = _decode_and_mask_rollouts(gen, eot_id, tok.decode)
+            step_scored.extend(scored)
+            rewards_t = torch.tensor(
+                [s["reward"] for s in scored],
+                dtype=torch.float32,
+                device=accelerator.device,
             )
 
-        gen = rollouts[:, prompt_len:]
-        x_seq = rollouts[:, :-1].contiguous()
-        y_seq = rollouts[:, 1:].contiguous()
-        start_pos = prompt_len - 1
-        mask, scored = _decode_and_mask_rollouts(gen, eot_id, tok.decode)
-        rewards_t = torch.tensor(
-            [s["reward"] for s in scored],
-            dtype=torch.float32,
-            device=accelerator.device,
-        )
+            with torch.no_grad(), accelerator.autocast():
+                ref_logp = token_logprobs(
+                    ref_model, x_seq, y_seq, tok.vocab_size, start_pos=start_pos
+                )
 
-        with torch.no_grad(), accelerator.autocast():
-            ref_logp = token_logprobs(
-                ref_model, x_seq, y_seq, tok.vocab_size, start_pos=start_pos
-            )
-
-        with accelerator.autocast():
-            policy_logp = token_logprobs(
-                model, x_seq, y_seq, tok.vocab_size, start_pos=start_pos
-            )
-            loss, kl = grpo_loss(
-                policy_logp, ref_logp, mask, rewards_t, kl_coef=rl_cfg.kl_coef
-            )
-
-        accelerator.backward(loss)
-        if rl_cfg.grad_clip > 0:
-            norm_tensor = accelerator.clip_grad_norm_(
-                model.parameters(), rl_cfg.grad_clip
-            )
-        optimizer.step()
-        optimizer.zero_grad(set_to_none=True)
+            with accelerator.accumulate(model):
+                with accelerator.autocast():
+                    policy_logp = token_logprobs(
+                        model, x_seq, y_seq, tok.vocab_size, start_pos=start_pos
+                    )
+                    loss, kl_val = grpo_loss(
+                        policy_logp, ref_logp, mask, rewards_t, kl_coef=rl_cfg.kl_coef
+                    )
+                step_kls.append(kl_val)
+                accelerator.backward(loss)
+                if accelerator.sync_gradients and rl_cfg.grad_clip > 0:
+                    norm_tensor = accelerator.clip_grad_norm_(
+                        model.parameters(), rl_cfg.grad_clip
+                    )
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
 
         if iter_num % rl_cfg.log_iters == 0 or iter_num == rl_cfg.max_iters - 1:
             sync_device(accelerator.device)
             norm = float(norm_tensor.item()) if norm_tensor is not None else 0.0
+            kl = sum(step_kls) / len(step_kls)
             if accelerator.is_main_process and eval_cues:
                 metrics = evaluate_couplet_metrics(
-                    unwrapped,
-                    eval_cues,
-                    tok.encode,
-                    tok.decode,
-                    eot_id,
-                    tok.vocab_size,
-                    rl_cfg,
-                    accelerator.device,
+                    unwrapped, eval_cues, tok, eot_id, rl_cfg, accelerator.device
                 )
             else:
-                metrics = {
-                    "reward": float(rewards_t.mean().item()),
-                    "clean_stop_rate": sum(s["clean_stop"] for s in scored)
-                    / len(scored),
-                    "two_line_rate": sum(s["two_line"] for s in scored) / len(scored),
-                    "rhyme_rate": sum(s["rhyme"] for s in scored) / len(scored),
-                }
+                metrics = _aggregate_couplet_scores(step_scored)
             metrics["kl"] = kl
             dt = max(time.perf_counter() - t_log, 1e-9)
             accelerator.print(
@@ -501,7 +482,7 @@ def train_rl(
             sync_device(accelerator.device)
             t_log = time.perf_counter()
 
-    return accelerator, model, train_view, metrics, history
+    return accelerator, model, ckpt_meta, metrics, history
 
 
 def rl_checkpoint_ready(rl_cfg: RLConfig) -> bool:
@@ -518,21 +499,26 @@ def ensure_rl_checkpoint(
         log_message(f"Using cached RL checkpoint: {rl_cfg.checkpoint_dir}", accelerator)
         return rl_cfg.checkpoint_dir
 
-    acc, model, train_view, metrics, history = train_rl(rl_cfg, accelerator=accelerator)
-    return save_checkpoint(
-        train_view,
-        acc,
-        model,
-        losses={},
-        checkpoint_dir=rl_cfg.checkpoint_dir,
-        history=history,
-        extra_meta={
-            "stage": "rl",
-            "fingerprint": rl_cfg.fingerprint(),
-            "metrics": metrics,
-            "rl_config": rl_cfg.to_dict(),
-        },
+    acc, model, parent_meta, metrics, history = train_rl(
+        rl_cfg, accelerator=accelerator
     )
+    unwrapped = acc.unwrap_model(model, keep_torch_compile=False)
+    if not isinstance(unwrapped, GPT):
+        raise TypeError(f"Expected GPT model, got {type(unwrapped).__name__}")
+    meta = CheckpointMeta(
+        stage="rl",
+        fingerprint=rl_cfg.fingerprint(),
+        init_from=rl_cfg.init_from,
+        tokenizer=parent_meta.tokenizer,
+        token_vocab_size=parent_meta.token_vocab_size,
+        corpus_id=parent_meta.corpus_id,
+        model=unwrapped.config,
+        num_params=unwrapped.get_num_params(),
+        config=rl_cfg.to_dict(),
+        metrics=metrics,
+        history=history,
+    )
+    return save_stage_checkpoint(acc, model, rl_cfg.checkpoint_dir, meta)
 
 
 def main() -> None:
@@ -541,6 +527,7 @@ def main() -> None:
     )
     parser.add_argument("--init-from", type=Path, default=None)
     parser.add_argument("--max-iters", type=int, default=100)
+    parser.add_argument("--prompts-per-step", type=int, default=4)
     parser.add_argument("--group-size", type=int, default=8)
     parser.add_argument("--max-new-tokens", type=int, default=48)
     parser.add_argument("--temperature", type=float, default=0.9)
@@ -562,6 +549,7 @@ def main() -> None:
             init_from=str(start_dir),
             data_path=args.data_path,
             max_iters=args.max_iters,
+            prompts_per_step=args.prompts_per_step,
             group_size=args.group_size,
             max_new_tokens=args.max_new_tokens,
             temperature=args.temperature,

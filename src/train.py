@@ -4,9 +4,8 @@ import argparse
 import math
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
-from typing import Any
 
 import torch
 from accelerate import Accelerator
@@ -19,8 +18,13 @@ from accelerate.utils import (
     set_seed,
 )
 from safetensors import safe_open
-from safetensors.torch import load_model, save_model
 
+from checkpoint import (
+    CheckpointMeta,
+    load_checkpoint,
+    save_checkpoint,
+    stage_checkpoint_ready,
+)
 from hyperparameters import (
     GPT2_VOCAB_SIZE,
     PRETRAINED_CONFIGS,
@@ -30,16 +34,10 @@ from hyperparameters import (
     VALID_TOKENIZERS,
     VOCAB_ALIGN,
     TrainConfig,
-    as_float,
-    atomic_path,
     eval_mode,
-    infer_arch_from_weights,
     is_int,
     pad_vocab_size,
-    read_json,
     read_json_dict,
-    read_safetensors_keys,
-    write_json_atomic,
 )
 from model import GPT, GPTConfig
 from tokenizer import compute_bpb, prepare_tokens
@@ -61,20 +59,27 @@ def log_message(msg: str, accelerator: Accelerator | None = None) -> None:
         print(msg)
 
 
-def build_accelerator(config: TrainConfig) -> Accelerator:
-    """Create Accelerator, honoring accelerate-launch environment overrides."""
-    mixed_precision = (
-        None if "ACCELERATE_MIXED_PRECISION" in os.environ else config.mixed_precision
+def build_accelerator(
+    *,
+    device: str,
+    mixed_precision: str,
+    gradient_accumulation_steps: int = 1,
+    compile_model: bool = False,
+    compile_mode: str = "default",
+) -> Accelerator:
+    """Create Accelerator from explicit runtime settings, honoring env overrides."""
+    resolved_mp = (
+        None if "ACCELERATE_MIXED_PRECISION" in os.environ else mixed_precision
     )
-    effective_mp = os.environ.get("ACCELERATE_MIXED_PRECISION", mixed_precision)
+    effective_mp = os.environ.get("ACCELERATE_MIXED_PRECISION", resolved_mp)
     dynamo_plugin = None
-    if "ACCELERATE_DYNAMO_BACKEND" not in os.environ and config.compile:
+    if "ACCELERATE_DYNAMO_BACKEND" not in os.environ and compile_model:
         dynamo_plugin = TorchDynamoPlugin(
             backend=DynamoBackend.INDUCTOR,
-            mode=config.compile_mode if config.device == "cuda" else "default",
+            mode=compile_mode if device == "cuda" else "default",
         )
     kwargs_handlers = None
-    if config.device == "cuda":
+    if device == "cuda":
         comm_wrapper = (
             DDPCommunicationHookType.BF16
             if effective_mp == "bf16"
@@ -87,13 +92,154 @@ def build_accelerator(config: TrainConfig) -> Accelerator:
             )
         ]
     return Accelerator(
-        cpu=(config.device == "cpu"),
-        mixed_precision=mixed_precision,
-        gradient_accumulation_steps=config.gradient_accumulation_steps,
+        cpu=(device == "cpu"),
+        mixed_precision=resolved_mp,
+        gradient_accumulation_steps=gradient_accumulation_steps,
         dataloader_config=DataLoaderConfiguration(non_blocking=True),
         dynamo_plugin=dynamo_plugin,
         kwargs_handlers=kwargs_handlers,
     )
+
+
+def get_lr(
+    step: int,
+    *,
+    learning_rate: float,
+    min_lr: float,
+    warmup_iters: int,
+    lr_decay_iters: int,
+) -> float:
+    """Cosine learning rate decay with linear warmup over optimizer steps."""
+    if warmup_iters > 0 and step < warmup_iters:
+        return learning_rate * (step + 1) / warmup_iters
+    if lr_decay_iters == 0:
+        return learning_rate
+    if step >= lr_decay_iters or lr_decay_iters <= warmup_iters:
+        return min_lr
+
+    decay_ratio = (step - warmup_iters) / (lr_decay_iters - warmup_iters)
+    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
+    return min_lr + coeff * (learning_rate - min_lr)
+
+
+def run_optimizer_step(
+    accelerator: Accelerator,
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    next_batch: Callable[[], tuple[torch.Tensor, torch.Tensor]],
+    *,
+    grad_accum: int,
+    grad_clip: float,
+    lr: float,
+) -> float:
+    """Run one full optimizer step across grad_accum micro-batches and return grad norm."""
+    norm_tensor: torch.Tensor | None = None
+    for _ in range(grad_accum):
+        x, y = next_batch()
+        with accelerator.accumulate(model):
+            with accelerator.autocast():
+                _, loss = model(x, y, return_logits=False)
+            accelerator.backward(loss)
+
+            if accelerator.sync_gradients:
+                if grad_clip > 0:
+                    norm_tensor = accelerator.clip_grad_norm_(
+                        model.parameters(), grad_clip
+                    )
+                for group in optimizer.param_groups:
+                    group["lr"] = lr
+
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+    return float(norm_tensor.item()) if norm_tensor is not None else 0.0
+
+
+@torch.no_grad()
+def evaluate_loss(
+    accelerator: Accelerator,
+    model: torch.nn.Module,
+    batches: Iterable[tuple[torch.Tensor, torch.Tensor]],
+) -> float:
+    """Evaluate reduced mean cross-entropy loss across a sequence of (x, y) batches."""
+    batch_losses: list[torch.Tensor] = []
+    with eval_mode(model):
+        for x, y in batches:
+            with accelerator.autocast():
+                _, loss = model(x, y, return_logits=False)
+            batch_losses.append(loss.detach())
+    local_mean = torch.stack(batch_losses).mean()
+    return float(accelerator.reduce(local_mean, reduction="mean").item())
+
+
+class EarlyStopper:
+    """Track best validation loss, snapshot best CPU weights, and restore on exit."""
+
+    def __init__(self, patience: int) -> None:
+        self.patience = patience
+        self.best_val = float("inf")
+        self.no_improve = 0
+        self.improved_last = False
+        self.best_state: dict[str, torch.Tensor] | None = None
+        self.best_losses: dict[str, float] | None = None
+
+    def update(
+        self,
+        val_loss: float,
+        losses: dict[str, float],
+        accelerator: Accelerator,
+        model: torch.nn.Module,
+    ) -> bool:
+        """Record val_loss; return True if patience is exhausted."""
+        if self.patience <= 0:
+            return False
+        if val_loss < self.best_val:
+            self.best_val = val_loss
+            self.no_improve = 0
+            self.improved_last = True
+            self.best_losses = dict(losses)
+            unwrapped = accelerator.unwrap_model(model, keep_torch_compile=False)
+            self.best_state = {
+                k: v.detach().cpu().clone() for k, v in unwrapped.state_dict().items()
+            }
+            return False
+        self.improved_last = False
+        self.no_improve += 1
+        return self.no_improve >= self.patience
+
+    def restore(
+        self,
+        accelerator: Accelerator,
+        model: torch.nn.Module,
+        current_losses: dict[str, float],
+    ) -> dict[str, float]:
+        """Restore best weights if the final step was not the best validation step."""
+        if (
+            self.best_state is not None
+            and self.best_losses is not None
+            and not self.improved_last
+        ):
+            accelerator.unwrap_model(model, keep_torch_compile=False).load_state_dict(
+                self.best_state, strict=True
+            )
+            return self.best_losses
+        return current_losses
+
+
+def save_stage_checkpoint(
+    accelerator: Accelerator,
+    model: torch.nn.Module,
+    checkpoint_dir: Path,
+    meta: CheckpointMeta,
+) -> Path:
+    """Synchronize ranks and atomically save unwrapped checkpoint on rank 0."""
+    unwrapped = accelerator.unwrap_model(model, keep_torch_compile=False)
+    if not isinstance(unwrapped, GPT):
+        raise TypeError(f"Expected GPT model, got {type(unwrapped).__name__}")
+    accelerator.wait_for_everyone()
+    if accelerator.is_main_process:
+        save_checkpoint(checkpoint_dir, unwrapped, meta)
+    accelerator.wait_for_everyone()
+    return Path(checkpoint_dir)
 
 
 class TokenBatcher:
@@ -105,6 +251,7 @@ class TokenBatcher:
         batch_size: int,
         block_size: int,
         target_device: torch.device,
+        grad_accum: int = 1,
         num_processes: int = 1,
         seed: int | None = None,
     ) -> None:
@@ -126,7 +273,9 @@ class TokenBatcher:
             block_size, dtype=torch.long, device=self.tokens.device
         )
         n_blocks = (len(tokens) - 1) // block_size
-        self.epoch_batches = max(1, n_blocks // max(1, batch_size * num_processes))
+        self.epoch_steps = max(
+            1, n_blocks // max(1, batch_size * grad_accum * num_processes)
+        )
         self.seed = seed
         self._train_gen = (
             torch.Generator(device=self.tokens.device).manual_seed(seed)
@@ -173,7 +322,11 @@ class TokenBatcher:
 
 
 def _build_batcher(
-    config: TrainConfig, accelerator: Accelerator, split: str
+    config: TrainConfig,
+    accelerator: Accelerator,
+    split: str,
+    *,
+    block_size: int,
 ) -> TokenBatcher:
     file_path = config.train_path if split == "train" else config.val_path
     with safe_open(file_path, framework="pt", device="cpu") as f:
@@ -192,76 +345,12 @@ def _build_batcher(
     return TokenBatcher(
         data,
         batch_size=config.batch_size,
-        block_size=config.block_size,
+        block_size=block_size,
         target_device=accelerator.device,
+        grad_accum=config.gradient_accumulation_steps,
         num_processes=accelerator.num_processes,
         seed=seed,
     )
-
-
-def get_lr(config: TrainConfig, step: int) -> float:
-    """Cosine learning rate decay with linear warmup."""
-    if config.warmup_iters > 0 and step < config.warmup_iters:
-        return config.learning_rate * (step + 1) / (config.warmup_iters + 1)
-    if config.lr_decay_iters == 0:
-        return config.learning_rate
-    if step >= config.lr_decay_iters or config.lr_decay_iters <= config.warmup_iters:
-        return config.min_lr
-
-    decay_ratio = (step - config.warmup_iters) / (
-        config.lr_decay_iters - config.warmup_iters
-    )
-    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
-    return config.min_lr + coeff * (config.learning_rate - config.min_lr)
-
-
-def load_checkpoint(
-    checkpoint_dir: Path,
-    device: str | torch.device = "cpu",
-    dropout: float | None = None,
-) -> tuple[TrainConfig, GPT]:
-    """Load TrainConfig and GPT weights from a safetensors checkpoint directory."""
-    checkpoint_dir = Path(checkpoint_dir)
-    config_file = checkpoint_dir / "config.json"
-    weights_file = checkpoint_dir / "model.safetensors"
-    if not config_file.is_file() or not weights_file.is_file():
-        raise FileNotFoundError(f"Incomplete checkpoint in {checkpoint_dir}")
-
-    saved = read_json_dict(config_file)
-    arch = infer_arch_from_weights(weights_file)
-    if arch is None:
-        raise ValueError(f"Invalid safetensors weights in {checkpoint_dir}")
-    saved["arch"] = arch
-    trusted_data_path = (
-        checkpoint_dir.parent.parent
-        if checkpoint_dir.parent.name == "checkpoints"
-        else None
-    )
-
-    cfg = TrainConfig.from_dict(saved, data_path=trusted_data_path)
-    if dropout is not None:
-        cfg.dropout = dropout
-    model = GPT(GPTConfig(**cfg.model_kwargs()))
-    missing, unexpected = load_model(model, str(weights_file), device="cpu")
-    if missing or unexpected:
-        raise ValueError(
-            f"Checkpoint mismatch in {checkpoint_dir}: missing={missing}, unexpected={unexpected}"
-        )
-    model.to(device)
-    return cfg, model
-
-
-def _sync_config_from_model(config: TrainConfig, model: GPT) -> None:
-    for field_name in (
-        "block_size",
-        "vocab_size",
-        "n_layer",
-        "n_head",
-        "n_embd",
-        "bias",
-        "arch",
-    ):
-        setattr(config, field_name, getattr(model.config, field_name))
 
 
 def initialize_model(config: TrainConfig) -> tuple[GPT, torch.optim.Optimizer]:
@@ -274,14 +363,14 @@ def initialize_model(config: TrainConfig) -> tuple[GPT, torch.optim.Optimizer]:
                 raise ValueError(
                     f"Invalid vocab_size in {config.meta_path}: {tok_vocab!r}"
                 )
-            config.vocab_size = pad_vocab_size(tok_vocab, VOCAB_ALIGN)
+            model_vocab = pad_vocab_size(tok_vocab, VOCAB_ALIGN)
         elif config.tokenizer == "gpt2":
-            config.vocab_size = pad_vocab_size(
+            model_vocab = pad_vocab_size(
                 max(config.vocab_size, GPT2_VOCAB_SIZE), VOCAB_ALIGN
             )
         else:
-            config.vocab_size = pad_vocab_size(config.vocab_size, VOCAB_ALIGN)
-        model = GPT(GPTConfig(**config.model_kwargs()))
+            model_vocab = pad_vocab_size(config.vocab_size, VOCAB_ALIGN)
+        model = GPT(GPTConfig(**config.model_kwargs(vocab_size=model_vocab)))
     else:
         if config.init_from in PRETRAINED_CONFIGS:
             model = GPT.from_pretrained(config.init_from, dropout=config.dropout)
@@ -289,18 +378,14 @@ def initialize_model(config: TrainConfig) -> tuple[GPT, torch.optim.Optimizer]:
             ckpt_dir = Path(config.init_from)
             if not ckpt_dir.is_dir():
                 raise ValueError(f"Unknown init_from value {config.init_from!r}")
-            ckpt_cfg, model = load_checkpoint(ckpt_dir, dropout=config.dropout)
-            if ckpt_cfg.tokenizer != config.tokenizer or (
-                config.tokenizer == "bpe"
-                and ckpt_cfg.bpe_vocab_size != config.bpe_vocab_size
-            ):
+            ckpt_meta, model = load_checkpoint(ckpt_dir, dropout=config.dropout)
+            if ckpt_meta.token_dir_name != config.token_dir.name:
                 raise ValueError(
                     f"Tokenizer mismatch: checkpoint {ckpt_dir.name} uses "
-                    f"{ckpt_cfg.token_dir.name!r}, but config specifies {config.token_dir.name!r}"
+                    f"{ckpt_meta.token_dir_name!r}, but config specifies {config.token_dir.name!r}"
                 )
         if config.block_size < model.config.block_size:
             model.crop_block_size(config.block_size)
-        _sync_config_from_model(config, model)
 
     optimizer = model.configure_optimizers(
         config.weight_decay, config.learning_rate, (config.beta1, config.beta2)
@@ -316,17 +401,10 @@ def estimate_loss(
     loaders: dict[str, TokenBatcher],
 ) -> dict[str, float]:
     """Evaluate mean cross-entropy loss across train and val batchers."""
-    out: dict[str, float] = {}
-    with eval_mode(model):
-        for split, loader in loaders.items():
-            batch_losses: list[torch.Tensor] = []
-            for x, y in loader.iter_eval(config.eval_iters):
-                with accelerator.autocast():
-                    _, loss = model(x, y, return_logits=False)
-                batch_losses.append(loss.detach())
-            local_mean = torch.stack(batch_losses).mean()
-            out[split] = float(accelerator.reduce(local_mean, reduction="mean").item())
-    return out
+    return {
+        split: evaluate_loss(accelerator, model, loader.iter_eval(config.eval_iters))
+        for split, loader in loaders.items()
+    }
 
 
 def train(
@@ -335,15 +413,24 @@ def train(
     history: list[dict[str, float | int]] | None = None,
 ) -> tuple[Accelerator, torch.nn.Module, dict[str, float]]:
     """Train GPT with Hugging Face Accelerate across CPU, MPS, or single/multi-GPU."""
-    accelerator = accelerator or build_accelerator(config)
+    accelerator = accelerator or build_accelerator(
+        device=config.device,
+        mixed_precision=config.mixed_precision,
+        gradient_accumulation_steps=config.gradient_accumulation_steps,
+        compile_model=config.compile,
+        compile_mode=config.compile_mode,
+    )
     if accelerator.device.type == "cuda":
         torch.set_float32_matmul_precision("high")
     if config.seed is not None:
         set_seed(config.seed)
 
     model, optimizer = initialize_model(config)
-    train_source = _build_batcher(config, accelerator, "train")
-    val_source = _build_batcher(config, accelerator, "val")
+    effective_block = model.config.block_size
+    train_source = _build_batcher(
+        config, accelerator, "train", block_size=effective_block
+    )
+    val_source = _build_batcher(config, accelerator, "val", block_size=effective_block)
     accelerator.print(
         f"\nTraining on {accelerator.device} "
         f"(arch={model.config.arch}, mixed_precision={accelerator.mixed_precision}, "
@@ -351,16 +438,11 @@ def train(
     )
     model, optimizer = accelerator.prepare(model, optimizer)
     accelerator.print(
-        f"\t1 epoch = {train_source.epoch_batches} batches; running {config.max_iters} iterations."
+        f"\t1 epoch = {train_source.epoch_steps} optimizer steps; running {config.max_iters} steps."
     )
 
     losses: dict[str, float] = {}
-    norm_tensor: torch.Tensor | None = None
-    best_val = float("inf")
-    no_improve = 0
-    best_state: dict[str, torch.Tensor] | None = None
-    best_losses: dict[str, float] | None = None
-    improved_last = False
+    stopper = EarlyStopper(config.early_stopping_patience)
 
     model.train()
     sync_device(accelerator.device)
@@ -368,28 +450,26 @@ def train(
     last_log_iter = 0
 
     for iter_num in range(config.max_iters):
-        x, y = train_source.next_batch()
-        with accelerator.accumulate(model):
-            with accelerator.autocast():
-                _, loss = model(x, y, return_logits=False)
-            accelerator.backward(loss)
-
-            if accelerator.sync_gradients:
-                if config.grad_clip > 0:
-                    norm_tensor = accelerator.clip_grad_norm_(
-                        model.parameters(), config.grad_clip
-                    )
-                lr = get_lr(config, iter_num)
-                for param_group in optimizer.param_groups:
-                    param_group["lr"] = lr
-
-            optimizer.step()
-            optimizer.zero_grad(set_to_none=True)
+        lr = get_lr(
+            iter_num,
+            learning_rate=config.learning_rate,
+            min_lr=config.min_lr,
+            warmup_iters=config.warmup_iters,
+            lr_decay_iters=config.lr_decay_iters,
+        )
+        norm = run_optimizer_step(
+            accelerator,
+            model,
+            optimizer,
+            train_source.next_batch,
+            grad_accum=config.gradient_accumulation_steps,
+            grad_clip=config.grad_clip,
+            lr=lr,
+        )
 
         if iter_num % config.log_iters == 0 or iter_num == config.max_iters - 1:
             sync_device(accelerator.device)
             dt = max(time.perf_counter() - t_log, 1e-9)
-            norm = float(norm_tensor.item()) if norm_tensor is not None else 0.0
             losses = estimate_loss(
                 config,
                 accelerator,
@@ -408,11 +488,12 @@ def train(
                 tok_per_s = (
                     steps
                     * config.batch_size
-                    * config.block_size
+                    * config.gradient_accumulation_steps
+                    * effective_block
                     * accelerator.num_processes
                     / dt
                 )
-                timing = f", {ms_per_iter:.1f} ms/iter, {tok_per_s:,.0f} tok/s"
+                timing = f", {ms_per_iter:.1f} ms/step, {tok_per_s:,.0f} tok/s"
             accelerator.print(
                 f"\tStep {iter_num}: train loss {losses['train']:.4f}, "
                 f"val loss {losses['val']:.4f}{bpb_msg}, norm {norm:.4f}{timing}"
@@ -422,7 +503,7 @@ def train(
                     "step": iter_num,
                     "train_loss": losses["train"],
                     "val_loss": losses["val"],
-                    "lr": get_lr(config, iter_num),
+                    "lr": lr,
                     "grad_norm": norm,
                 }
                 if val_bpb is not None:
@@ -431,102 +512,52 @@ def train(
                     entry["tok_per_s"] = round(tok_per_s, 1)
                 history.append(entry)
 
-            if config.early_stopping_patience > 0:
-                val_loss = losses["val"]
-                if val_loss < best_val:
-                    best_val = val_loss
-                    no_improve = 0
-                    improved_last = True
-                    best_losses = dict(losses)
-                    unwrapped = accelerator.unwrap_model(
-                        model, keep_torch_compile=False
-                    )
-                    best_state = {
-                        k: v.detach().cpu().clone()
-                        for k, v in unwrapped.state_dict().items()
-                    }
-                else:
-                    improved_last = False
-                    no_improve += 1
-                    if no_improve >= config.early_stopping_patience:
-                        accelerator.print(
-                            f"\tEarly stopping at step {iter_num} "
-                            f"(best val loss {best_val:.4f})."
-                        )
-                        break
+            if stopper.update(losses["val"], losses, accelerator, model):
+                accelerator.print(
+                    f"\tEarly stopping at step {iter_num} "
+                    f"(best val loss {stopper.best_val:.4f})."
+                )
+                break
 
             sync_device(accelerator.device)
             t_log = time.perf_counter()
             last_log_iter = iter_num
 
-    if best_state is not None and best_losses is not None and not improved_last:
-        accelerator.unwrap_model(model, keep_torch_compile=False).load_state_dict(
-            best_state, strict=True
-        )
-        losses = best_losses
-
+    losses = stopper.restore(accelerator, model, losses)
     return accelerator, model, losses
-
-
-def save_checkpoint(
-    config: TrainConfig,
-    accelerator: Accelerator,
-    model: torch.nn.Module,
-    losses: dict[str, float] | None = None,
-    checkpoint_dir: Path | None = None,
-    history: list[dict[str, float | int]] | None = None,
-    extra_meta: dict[str, Any] | None = None,
-) -> Path:
-    """Save unwrapped safetensors weights and JSON config atomically on rank 0."""
-    target_dir = (
-        Path(checkpoint_dir) if checkpoint_dir is not None else config.checkpoint_dir
-    )
-    unwrapped = accelerator.unwrap_model(model, keep_torch_compile=False)
-    accelerator.wait_for_everyone()
-    if accelerator.is_main_process:
-        with atomic_path(target_dir / "model.safetensors") as tmp:
-            save_model(unwrapped, str(tmp))
-        num_params = (
-            unwrapped.get_num_params()
-            if isinstance(unwrapped, GPT)
-            else sum(p.numel() for p in unwrapped.parameters())
-        )
-        meta: dict[str, Any] = {
-            **config.to_dict(),
-            "fingerprint": config.fingerprint(),
-            "num_params": num_params,
-            "losses": losses or {},
-        }
-        if history:
-            meta["history"] = history
-        if extra_meta:
-            meta.update(extra_meta)
-        write_json_atomic(target_dir / "config.json", meta)
-    accelerator.wait_for_everyone()
-    return target_dir
-
-
-def stage_checkpoint_ready(checkpoint_dir: Path, stage: str, fingerprint: str) -> bool:
-    """Return True when valid weights, stage, and matching fingerprint exist."""
-    keys = read_safetensors_keys(checkpoint_dir / "model.safetensors")
-    saved = read_json(checkpoint_dir / "config.json")
-    return bool(
-        keys
-        and saved is not None
-        and saved.get("stage", "pretrain") == stage
-        and saved.get("fingerprint") == fingerprint
-    )
 
 
 def checkpoint_ready(
     config: TrainConfig,
     checkpoint_dir: Path | None = None,
 ) -> bool:
-    """Return True when valid weights and matching config.json exist."""
+    """Return True when valid weights and matching pretrain config.json exist."""
     target_dir = (
         Path(checkpoint_dir) if checkpoint_dir is not None else config.checkpoint_dir
     )
     return stage_checkpoint_ready(target_dir, "pretrain", config.fingerprint())
+
+
+def build_pretrain_meta(
+    config: TrainConfig,
+    model: GPT,
+    losses: dict[str, float] | None = None,
+    history: list[dict[str, float | int]] | None = None,
+) -> CheckpointMeta:
+    """Construct canonical CheckpointMeta for a Stage 1 pretrain run."""
+    return CheckpointMeta(
+        stage="pretrain",
+        fingerprint=config.fingerprint(),
+        init_from=config.init_from,
+        tokenizer=config.tokenizer,
+        token_vocab_size=config.vocab_size if config.tokenizer == "bpe" else None,
+        corpus_id=config.corpus_id,
+        model=model.config,
+        num_params=model.get_num_params(),
+        config=config.to_dict(),
+        losses=losses or {},
+        history=history or [],
+    )
 
 
 def ensure_checkpoint(
@@ -541,125 +572,11 @@ def ensure_checkpoint(
 
     history: list[dict[str, float | int]] = []
     acc, model, losses = train(config, accelerator=accelerator, history=history)
-    return save_checkpoint(config, acc, model, losses, history=history)
-
-
-def _leaderboard_sort_key(row: dict[str, Any]) -> tuple[Any, ...]:
-    stage = row.get("stage", "pretrain")
-    if stage == "rl":
-        r = row.get("reward")
-        return (2, r is None, -(r if r is not None else -float("inf")), row["name"])
-    if stage == "sft":
-        v = row.get("val_loss")
-        return (1, v is None, v if v is not None else float("inf"), row["name"])
-    bpb, v = row.get("val_bpb"), row.get("val_loss")
-    return (
-        0,
-        bpb is None,
-        bpb if bpb is not None else float("inf"),
-        v is None,
-        v if v is not None else float("inf"),
-        row["name"],
-    )
-
-
-def list_checkpoints(data_path: Path) -> list[dict[str, Any]]:
-    """Scan data_path/checkpoints for valid runs and return sorted leaderboard entries."""
-    checkpoints_dir = Path(data_path) / "checkpoints"
-    if not checkpoints_dir.is_dir():
-        return []
-
-    entries: list[dict[str, Any]] = []
-    for ckpt_dir in sorted(checkpoints_dir.iterdir()):
-        if not ckpt_dir.is_dir():
-            continue
-        weights_file = ckpt_dir / "model.safetensors"
-        saved = read_json(ckpt_dir / "config.json")
-        arch = infer_arch_from_weights(weights_file)
-        if saved is None or arch is None:
-            continue
-        try:
-            cfg = TrainConfig.from_dict(
-                {**saved, "arch": arch}, data_path=Path(data_path)
-            )
-        except TypeError, ValueError:
-            continue
-
-        raw_stage = saved.get("stage", "pretrain")
-        stage = raw_stage if isinstance(raw_stage, str) and raw_stage else "pretrain"
-        losses = saved.get("losses")
-        loss_map = losses if isinstance(losses, dict) else {}
-        val_loss = as_float(loss_map.get("val"))
-        val_bpb = as_float(loss_map.get("val_bpb"))
-        if stage == "pretrain" and val_bpb is None and val_loss is not None:
-            val_bpb = compute_bpb(val_loss, cfg.meta_path)
-
-        metrics = saved.get("metrics")
-        metric_map = metrics if isinstance(metrics, dict) else {}
-
-        num_params = saved.get("num_params")
-        resolved_params = num_params if is_int(num_params) else None
-
-        entries.append(
-            {
-                "name": ckpt_dir.name,
-                "path": ckpt_dir,
-                "stage": stage,
-                "corpus": cfg.corpus_id or "tiny-shakespeare",
-                "arch": cfg.arch,
-                "tokenizer": cfg.token_dir.name,
-                "params_m": (resolved_params / 1e6)
-                if resolved_params is not None
-                else None,
-                "max_iters": cfg.max_iters,
-                "val_loss": val_loss,
-                "val_bpb": val_bpb,
-                "reward": as_float(metric_map.get("reward")),
-                "clean_stop_rate": as_float(metric_map.get("clean_stop_rate")),
-                "two_line_rate": as_float(metric_map.get("two_line_rate")),
-                "rhyme_rate": as_float(metric_map.get("rhyme_rate")),
-            }
-        )
-
-    entries.sort(key=_leaderboard_sort_key)
-    return entries
-
-
-def resolve_checkpoint(
-    ckpt_arg: Path | None,
-    data_path: Path,
-    *,
-    preferred_stages: tuple[str, ...] = (),
-) -> Path:
-    """Resolve an explicit checkpoint path/name or pick the top local checkpoint."""
-    if ckpt_arg is not None:
-        if ckpt_arg.is_dir():
-            return ckpt_arg
-        checkpoints_dir = (data_path / "checkpoints").resolve()
-        if (
-            not ckpt_arg.is_absolute()
-            and len(ckpt_arg.parts) == 1
-            and ckpt_arg.name not in {".", ".."}
-        ):
-            named = (checkpoints_dir / ckpt_arg).resolve()
-            if named.is_relative_to(checkpoints_dir) and named.is_dir():
-                return named
-        raise FileNotFoundError(f"Checkpoint not found: {ckpt_arg}")
-
-    runs = list_checkpoints(data_path)
-    for stage in preferred_stages:
-        matching = [r for r in runs if r["stage"] == stage]
-        if matching:
-            chosen = matching[0]["path"]
-            print(f"Using {stage} checkpoint: {chosen}")
-            return chosen
-    if runs:
-        chosen = runs[0]["path"]
-        print(f"Using checkpoint: {chosen}")
-        return chosen
-    raise FileNotFoundError(
-        f"No checkpoints found in {data_path / 'checkpoints'}; run `uv run python src/train.py` first."
-    )
+    unwrapped = acc.unwrap_model(model, keep_torch_compile=False)
+    if not isinstance(unwrapped, GPT):
+        raise TypeError(f"Expected GPT model, got {type(unwrapped).__name__}")
+    meta = build_pretrain_meta(config, unwrapped, losses=losses, history=history)
+    return save_stage_checkpoint(acc, model, config.checkpoint_dir, meta)
 
 
 def main() -> None:
@@ -709,7 +626,13 @@ def main() -> None:
 
     try:
         config = TrainConfig.auto(device=args.device, **overrides)
-        accelerator = build_accelerator(config)
+        accelerator = build_accelerator(
+            device=config.device,
+            mixed_precision=config.mixed_precision,
+            gradient_accumulation_steps=config.gradient_accumulation_steps,
+            compile_model=config.compile,
+            compile_mode=config.compile_mode,
+        )
 
         if accelerator.is_main_process:
             prepare_tokens(config, overwrite=args.overwrite)

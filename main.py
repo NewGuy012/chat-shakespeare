@@ -6,22 +6,21 @@ app = marimo.App(width="full", sql_output="native")
 with app.setup:
     import html
     import time
-    from dataclasses import replace
     from pathlib import Path
 
     import marimo as mo
     import torch
 
+    from checkpoint import list_checkpoints, load_checkpoint
     from hyperparameters import (
         TrainConfig,
         as_float,
         autocast_context,
         eval_mode,
-        read_json,
     )
     from sample import SampleConfig, sample
-    from tokenizer import load_tokenizer, prepare_tokens, resolve_meta_path
-    from train import ensure_checkpoint, list_checkpoints, load_checkpoint
+    from tokenizer import load_tokenizer, prepare_tokens
+    from train import ensure_checkpoint
     from visualize import (
         attention_heatmap_chart,
         format_leaderboard,
@@ -110,54 +109,50 @@ def _(checkpoint_dir, config):
 @app.cell
 def _(ckpt_picker, config, runs_by_path):
     selected_ckpt = Path(str(ckpt_picker.value))
-    loaded_cfg, model = load_checkpoint(selected_ckpt, device=config.device)
-    active_cfg = replace(
-        loaded_cfg,
-        data_path=config.data_path,
-        device=config.device,
-        mixed_precision=config.mixed_precision,
+    ckpt_meta, model = load_checkpoint(selected_ckpt, device=config.device)
+    active_tokenizer = load_tokenizer(
+        ckpt_meta.meta_path(config.data_path, checkpoint_dir=selected_ckpt)
     )
 
     run = runs_by_path.get(str(selected_ckpt), {})
-    saved_meta = read_json(selected_ckpt / "config.json") or {}
-    stage = str(run.get("stage") or saved_meta.get("stage", "pretrain"))
+    stage = ckpt_meta.stage
 
     def _fmt_num(val: object, fmt: str) -> str:
         num = as_float(val)
         return format(num, fmt) if num is not None else "—"
 
-    tok_label = str(run.get("tokenizer") or active_cfg.token_dir.name)
+    tok_label = ckpt_meta.token_dir_name
 
     if stage == "rl":
         _stat_mid_a = mo.stat(
-            value=_fmt_num(run.get("reward"), ".3f"),
+            value=_fmt_num(ckpt_meta.metrics.get("reward"), ".3f"),
             label="Mean Reward",
             bordered=True,
         )
         _stat_mid_b = mo.stat(
-            value=f"{_fmt_num(run.get('two_line_rate'), '.0%')} / {_fmt_num(run.get('rhyme_rate'), '.0%')}",
+            value=f"{_fmt_num(ckpt_meta.metrics.get('two_line_rate'), '.0%')} / {_fmt_num(ckpt_meta.metrics.get('rhyme_rate'), '.0%')}",
             label="2-Line / Rhyme",
             bordered=True,
         )
     elif stage == "sft":
         _stat_mid_a = mo.stat(
-            value=_fmt_num(run.get("val_loss"), ".4f"),
+            value=_fmt_num(ckpt_meta.losses.get("val"), ".4f"),
             label="Val Loss (Masked)",
             bordered=True,
         )
         _stat_mid_b = mo.stat(
-            value=_fmt_num(run.get("clean_stop_rate"), ".0%"),
+            value=_fmt_num(ckpt_meta.metrics.get("clean_stop_rate"), ".0%"),
             label="Clean Stop %",
             bordered=True,
         )
     else:
         _stat_mid_a = mo.stat(
-            value=_fmt_num(run.get("val_loss"), ".4f"),
+            value=_fmt_num(ckpt_meta.losses.get("val"), ".4f"),
             label="Val Loss",
             bordered=True,
         )
         _stat_mid_b = mo.stat(
-            value=_fmt_num(run.get("val_bpb"), ".3f"),
+            value=_fmt_num(ckpt_meta.losses.get("val_bpb"), ".3f"),
             label="Val BPB",
             bordered=True,
         )
@@ -172,7 +167,7 @@ def _(ckpt_picker, config, runs_by_path):
             _stat_mid_a,
             _stat_mid_b,
             mo.stat(
-                value=f"{stage} · {active_cfg.arch} · {tok_label}",
+                value=f"{stage} · {ckpt_meta.model.arch} · {tok_label}",
                 label="Stage · Arch · Tokenizer",
                 bordered=True,
             ),
@@ -180,8 +175,8 @@ def _(ckpt_picker, config, runs_by_path):
         widths="equal",
     )
 
-    history = saved_meta.get("history")
-    if isinstance(history, list) and history:
+    history = ckpt_meta.history
+    if history:
         try:
             if stage == "rl":
                 curve_view: object = mo.ui.altair_chart(rl_metrics_chart(history))
@@ -206,8 +201,9 @@ def _(ckpt_picker, config, runs_by_path):
             kind="info",
         )
 
+    _ = run
     mo.vstack([mo.md("### Model Overview & Training Curve"), stats, curve_view])
-    return active_cfg, model, stage
+    return active_tokenizer, model, stage
 
 
 @app.cell
@@ -347,7 +343,8 @@ def _(
 
 @app.cell
 def _(
-    active_cfg,
+    active_tokenizer,
+    config,
     lock_seed,
     max_tokens_slider,
     model,
@@ -382,7 +379,9 @@ def _(
     _elapsed = 0.0
     _t0 = time.perf_counter()
     try:
-        _results = sample(active_cfg, sample_cfg, model=model, quiet=True)
+        _results = sample(
+            config, sample_cfg, model=model, tokenizer=active_tokenizer, quiet=True
+        )
         _gen_output = _results[0] if _results else ""
         _elapsed = max(time.perf_counter() - _t0, 1e-9)
     except (OSError, TypeError, ValueError) as exc:
@@ -399,7 +398,8 @@ def _(
 
 @app.cell
 def _(
-    active_cfg,
+    active_tokenizer,
+    config,
     model,
     prompt_box,
     temp_slider,
@@ -407,35 +407,31 @@ def _(
     topp_slider,
 ):
     _raw_prompt = prompt_box.value or "\n"
-    _xray_meta = resolve_meta_path(active_cfg, data_path=active_cfg.data_path)
     _top_k_xray, _top_p_xray = sampling_limits(topk_slider, topp_slider)
 
     _xray_error: str | None = None
     _pieces: list[tuple[int, str]] = []
     _top_tokens: list[tuple[int, float]] = []
     _attentions: list[torch.Tensor] = []
-    _decode_fn = None
 
     try:
-        _tok = load_tokenizer(_xray_meta)
-        _decode_fn = _tok.decode
-        _ids = _tok.encode(_raw_prompt)
+        _ids = active_tokenizer.encode(_raw_prompt)
         if not _ids:
             raise ValueError("Prompt encoded to zero tokens")
-        _pieces = [(tid, _tok.decode([tid])) for tid in _ids]
-        _device = torch.device(active_cfg.device)
+        _pieces = [(tid, active_tokenizer.decode([tid])) for tid in _ids]
+        _device = torch.device(config.device)
         _idx = torch.tensor(_ids, dtype=torch.long, device=_device).unsqueeze(0)
         with (
             eval_mode(model),
             torch.no_grad(),
-            autocast_context(_device, active_cfg.mixed_precision),
+            autocast_context(_device, config.mixed_precision),
         ):
             _inspected = model.inspect(
                 _idx,
                 temperature=float(temp_slider.value),
                 top_k=_top_k_xray,
                 top_p=_top_p_xray,
-                valid_vocab_size=_tok.vocab_size,
+                valid_vocab_size=active_tokenizer.vocab_size,
                 top_n=10,
                 capture_attention=True,
             )
@@ -449,7 +445,7 @@ def _(
         "pieces": _pieces,
         "top_tokens": _top_tokens,
         "attentions": _attentions,
-        "decode": _decode_fn,
+        "decode": active_tokenizer.decode,
     }
     return (xray_result,)
 

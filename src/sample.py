@@ -7,6 +7,13 @@ from pathlib import Path
 
 import torch
 
+from checkpoint import (
+    CheckpointMeta,
+    list_checkpoints,
+    load_checkpoint,
+    resolve_checkpoint,
+    stage_checkpoint_ready,
+)
 from hyperparameters import (
     _DEFAULT_ROOT,
     VALID_DEVICES,
@@ -19,12 +26,6 @@ from hyperparameters import (
 )
 from model import GPT
 from tokenizer import TextTokenizer, load_tokenizer, resolve_meta_path
-from train import (
-    checkpoint_ready,
-    list_checkpoints,
-    load_checkpoint,
-    resolve_checkpoint,
-)
 
 
 @dataclass
@@ -52,6 +53,7 @@ def _prepare_generation(
     sample_config: SampleConfig,
     model: GPT | None,
     checkpoint_dir: Path | None,
+    tokenizer: TextTokenizer | None = None,
 ) -> tuple[
     torch.device,
     GPT,
@@ -66,13 +68,16 @@ def _prepare_generation(
             if checkpoint_dir is not None
             else config.checkpoint_dir
         )
-        ckpt_cfg, loaded = load_checkpoint(target_ckpt, device=device)
-        meta_path = resolve_meta_path(ckpt_cfg, data_path=config.data_path)
+        ckpt_meta, loaded = load_checkpoint(target_ckpt, device=device)
+        tok = tokenizer or load_tokenizer(
+            ckpt_meta.meta_path(config.data_path, checkpoint_dir=target_ckpt)
+        )
     else:
         loaded = model.to(device)
-        meta_path = resolve_meta_path(config, data_path=config.data_path)
+        tok = tokenizer or load_tokenizer(
+            resolve_meta_path(config, data_path=config.data_path)
+        )
 
-    tok = load_tokenizer(meta_path)
     eot_id = tok.eot_token_id if sample_config.stop_on_eot else None
     start_ids = tok.encode(sample_config.start)
     if not start_ids:
@@ -86,6 +91,8 @@ def sample_stream(
     sample_config: SampleConfig,
     model: GPT | None = None,
     checkpoint_dir: Path | None = None,
+    *,
+    tokenizer: TextTokenizer | None = None,
 ) -> Iterator[str]:
     """Stream newly generated UTF-8 text chunks for a single sequence."""
     if sample_config.num_samples != 1:
@@ -94,7 +101,7 @@ def sample_stream(
         )
 
     device, loaded, x, tok, stop_token_id = _prepare_generation(
-        config, sample_config, model, checkpoint_dir
+        config, sample_config, model, checkpoint_dir, tokenizer=tokenizer
     )
     if sample_config.max_new_tokens == 0:
         return
@@ -134,6 +141,7 @@ def sample(
     model: GPT | None = None,
     checkpoint_dir: Path | None = None,
     *,
+    tokenizer: TextTokenizer | None = None,
     quiet: bool = False,
 ) -> list[str]:
     """Generate text samples from a saved checkpoint or pre-loaded GPT model."""
@@ -145,7 +153,11 @@ def sample(
             print(sample_config.start, end="", flush=True)
         chunks: list[str] = []
         for chunk in sample_stream(
-            config, sample_config, model=model, checkpoint_dir=checkpoint_dir
+            config,
+            sample_config,
+            model=model,
+            checkpoint_dir=checkpoint_dir,
+            tokenizer=tokenizer,
         ):
             if not quiet:
                 print(chunk, end="", flush=True)
@@ -155,7 +167,7 @@ def sample(
         return [sample_config.start + "".join(chunks)]
 
     device, loaded, x, tok, stop_token_id = _prepare_generation(
-        config, sample_config, model, checkpoint_dir
+        config, sample_config, model, checkpoint_dir, tokenizer=tokenizer
     )
     prompt_len = x.size(1)
     if sample_config.num_samples > 1:
@@ -232,16 +244,14 @@ def _run_interactive(
     run_cfg: TrainConfig,
     sample_cfg: SampleConfig,
     model: GPT,
-    ckpt_cfg: TrainConfig,
+    ckpt_meta: CheckpointMeta,
+    checkpoint_dir: Path,
 ) -> None:
     print(
         "Interactive mode (commands: /temp, /topk, /topp, /tokens, /seed, /eot, /help, /quit)"
     )
-    active_cfg = replace(
-        ckpt_cfg,
-        data_path=run_cfg.data_path,
-        device=run_cfg.device,
-        mixed_precision=run_cfg.mixed_precision,
+    tok = load_tokenizer(
+        ckpt_meta.meta_path(run_cfg.data_path, checkpoint_dir=checkpoint_dir)
     )
     while True:
         try:
@@ -302,7 +312,7 @@ def _run_interactive(
         prompt = line.replace("\\n", "\n")
         turn_cfg = replace(sample_cfg, start=prompt, num_samples=1, stream=True)
         try:
-            sample(active_cfg, turn_cfg, model=model)
+            sample(run_cfg, turn_cfg, model=model, tokenizer=tok)
         except ValueError as exc:
             print(f"Generation error: {exc}")
 
@@ -333,7 +343,9 @@ def main() -> None:
 
     run_cfg = TrainConfig.auto(device=args.device, data_path=args.data_path)
     try:
-        if args.checkpoint is None and checkpoint_ready(run_cfg):
+        if args.checkpoint is None and stage_checkpoint_ready(
+            run_cfg.checkpoint_dir, "pretrain", run_cfg.fingerprint()
+        ):
             ckpt_dir = run_cfg.checkpoint_dir
         else:
             ckpt_dir = resolve_checkpoint(args.checkpoint, args.data_path)
@@ -359,8 +371,8 @@ def main() -> None:
 
     try:
         if args.interactive:
-            ckpt_cfg, model = load_checkpoint(ckpt_dir, device=run_cfg.device)
-            _run_interactive(run_cfg, sample_cfg, model, ckpt_cfg)
+            ckpt_meta, model = load_checkpoint(ckpt_dir, device=run_cfg.device)
+            _run_interactive(run_cfg, sample_cfg, model, ckpt_meta, ckpt_dir)
             return
 
         sample(run_cfg, sample_cfg, checkpoint_dir=ckpt_dir)

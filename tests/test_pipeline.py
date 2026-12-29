@@ -17,6 +17,12 @@ from safetensors.torch import save_file, save_model
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
+from checkpoint import (
+    CheckpointMeta,
+    list_checkpoints,
+    load_checkpoint,
+    resolve_checkpoint,
+)
 from hyperparameters import GPT2_VOCAB_SIZE, TrainConfig, write_json_atomic
 from model import GPT, Block, GPTConfig, KVCache, RMSNorm
 from rl import (
@@ -55,14 +61,12 @@ from tokenizer import (
 )
 from train import (
     build_accelerator,
+    build_pretrain_meta,
     checkpoint_ready,
     ensure_checkpoint,
     get_lr,
     initialize_model,
-    list_checkpoints,
-    load_checkpoint,
-    resolve_checkpoint,
-    save_checkpoint,
+    save_stage_checkpoint,
     train,
 )
 from train import main as train_main
@@ -106,6 +110,7 @@ def _tiny_cfg(tmp: str, **overrides: object) -> TrainConfig:
         "n_layer": 1,
         "n_head": 2,
         "n_embd": 16,
+        "early_stopping_patience": 0,
         "max_iters": 2,
         "warmup_iters": 1,
         "log_iters": 1,
@@ -132,7 +137,7 @@ class PipelineTests(unittest.TestCase):
             char_cfg = _tiny_cfg(tmp, tokenizer="char")
             gpt2_cfg = _tiny_cfg(tmp, init_from="gpt2")
 
-            tok_bpe, meta_bpe, obj_bpe = tokenize_bpe(_DS, bpe_cfg.bpe_vocab_size)
+            tok_bpe, meta_bpe, obj_bpe = tokenize_bpe(_DS, bpe_cfg.vocab_size)
             save_tokens(bpe_cfg, tok_bpe, meta_bpe, obj_bpe)
             bpe = load_tokenizer(bpe_cfg.meta_path)
             self.assertEqual(bpe.vocab_size, meta_bpe["vocab_size"])
@@ -164,7 +169,7 @@ class PipelineTests(unittest.TestCase):
             stale = {
                 "tokenizer": "bpe",
                 "vocab_size": meta_bpe["vocab_size"],
-                "bpe_vocab_size": bpe_cfg.bpe_vocab_size,
+                "bpe_vocab_size": bpe_cfg.vocab_size,
             }
             bpe_cfg.meta_path.write_text(json.dumps(stale), encoding="utf-8")
             self.assertFalse(tokens_ready(bpe_cfg))
@@ -227,17 +232,22 @@ class PipelineTests(unittest.TestCase):
     def test_config_presets_validation_and_security(self) -> None:
         cpu = TrainConfig.auto("cpu", max_iters=200, learning_rate=5e-4)
         self.assertEqual(
-            (cpu.arch, cpu.mixed_precision, cpu.compile_mode),
-            ("modern", "no", "default"),
+            (
+                cpu.arch,
+                cpu.mixed_precision,
+                cpu.compile_mode,
+                cpu.early_stopping_patience,
+            ),
+            ("modern", "no", "default", 4),
         )
         self.assertEqual(cpu.lr_decay_iters, 200)
         self.assertAlmostEqual(cpu.min_lr, 5e-5)
         self.assertEqual(TrainConfig.auto("mps").device, "mps")
 
         for vram_gb, exp_bs, exp_acc, exp_iters, exp_b2 in (
-            (8, 32, 2, 5000, 0.99),
-            (16, 64, 1, 5000, 0.99),
-            (48, 128, 1, 2500, 0.95),
+            (8, 32, 2, 1500, 0.99),
+            (16, 64, 1, 1500, 0.99),
+            (48, 128, 1, 750, 0.95),
         ):
             props = SimpleNamespace(total_memory=vram_gb * 1024**3)
             with (
@@ -256,6 +266,7 @@ class PipelineTests(unittest.TestCase):
                         cuda_cfg.beta2,
                         cuda_cfg.mixed_precision,
                         cuda_cfg.compile_mode,
+                        cuda_cfg.early_stopping_patience,
                     ),
                     (
                         exp_bs,
@@ -265,14 +276,39 @@ class PipelineTests(unittest.TestCase):
                         exp_b2,
                         "bf16",
                         "reduce-overhead",
+                        4,
                     ),
                 )
 
-        self.assertLess(get_lr(cpu, 0), cpu.learning_rate)
-        self.assertEqual(get_lr(cpu, cpu.lr_decay_iters), cpu.min_lr)
+        self.assertLess(
+            get_lr(
+                0,
+                learning_rate=cpu.learning_rate,
+                min_lr=cpu.min_lr,
+                warmup_iters=cpu.warmup_iters,
+                lr_decay_iters=cpu.lr_decay_iters,
+            ),
+            cpu.learning_rate,
+        )
         self.assertEqual(
-            get_lr(TrainConfig.auto("cpu", lr_decay_iters=0, warmup_iters=0), 5),
-            TrainConfig.auto("cpu").learning_rate,
+            get_lr(
+                cpu.lr_decay_iters,
+                learning_rate=cpu.learning_rate,
+                min_lr=cpu.min_lr,
+                warmup_iters=cpu.warmup_iters,
+                lr_decay_iters=cpu.lr_decay_iters,
+            ),
+            cpu.min_lr,
+        )
+        self.assertEqual(
+            get_lr(
+                5,
+                learning_rate=cpu.learning_rate,
+                min_lr=cpu.min_lr,
+                warmup_iters=0,
+                lr_decay_iters=0,
+            ),
+            cpu.learning_rate,
         )
 
         with tempfile.TemporaryDirectory() as t1, tempfile.TemporaryDirectory() as t2:
@@ -284,8 +320,6 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(a.checkpoint_name, b.checkpoint_name)
 
             before = a.checkpoint_dir
-            a.vocab_size = 300
-            self.assertEqual(a.checkpoint_dir, before)
             self.assertNotEqual(
                 TrainConfig.auto("cpu", data_path=Path(t1), arch="gpt2").checkpoint_dir,
                 before,
@@ -303,24 +337,45 @@ class PipelineTests(unittest.TestCase):
             )
 
             # Untrusted config.json cannot inject host paths or NaN values.
-            injected = TrainConfig.from_dict(
-                {"data_path": "/etc", "text_file": "/etc/passwd"},
-                data_path=Path(t1),
+            injected = CheckpointMeta.from_dict(
+                {
+                    "stage": "pretrain",
+                    "fingerprint": "abc123",
+                    "init_from": "scratch",
+                    "tokenizer": "bpe",
+                    "token_vocab_size": 1024,
+                    "model": {
+                        "block_size": 8,
+                        "vocab_size": 1024,
+                        "n_layer": 1,
+                        "n_head": 2,
+                        "n_embd": 8,
+                        "dropout": 0.0,
+                        "bias": False,
+                        "arch": "modern",
+                    },
+                    "num_params": 100,
+                    "config": {
+                        "data_path": "/etc",
+                        "text_file": "/etc/passwd",
+                        "max_iters": 2,
+                    },
+                }
             )
-            self.assertEqual(injected.data_path, Path(t1))
-            self.assertIsNone(injected.text_file)
+            self.assertNotIn("data_path", injected.config)
+            self.assertNotIn("text_file", injected.config)
             with self.assertRaises(ValueError):
                 write_json_atomic(Path(t1) / "nan.json", {"val": float("nan")})
 
         for bad_id in ("../escape", "..", "a/b", "bad id"):
             with self.assertRaises(ValueError):
-                TrainConfig.from_dict({"corpus_id": bad_id})
+                TrainConfig(corpus_id=bad_id)
 
         bad_cases: tuple[dict[str, Any], ...] = (
             {"arch": "unknown"},
             {"compile_mode": "turbo"},
             {"tokenizer": "unknown"},
-            {"bpe_vocab_size": 100},
+            {"vocab_size": 100},
             {"n_embd": 12, "n_head": 4, "arch": "modern"},
             {"device": "mps", "mixed_precision": "fp16"},
             {"batch_size": True},
@@ -531,10 +586,6 @@ class PipelineTests(unittest.TestCase):
             self.assertIs(loaded.transformer.wte.weight, loaded.lm_head.weight)
 
     def test_pretrain_checkpoint_bpb_sample_and_cli(self) -> None:
-        self.assertEqual(
-            TrainConfig.from_dict({"init_from": "scratch", "vocab_size": 65}).tokenizer,
-            "char",
-        )
         with (
             tempfile.TemporaryDirectory() as tmp,
             patch("tokenizer.download", return_value=_DS),
@@ -547,14 +598,14 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(ckpt_dir, cfg.checkpoint_dir)
             self.assertTrue(checkpoint_ready(cfg))
 
-            # Portable config.json omits host data_path; load_checkpoint infers it.
+            # Canonical portable config.json omits host data_path; load_checkpoint returns CheckpointMeta.
             saved_cfg = json.loads(
                 (ckpt_dir / "config.json").read_text(encoding="utf-8")
             )
-            self.assertNotIn("data_path", saved_cfg)
-            ckpt_cfg, loaded_model = load_checkpoint(ckpt_dir, device="cpu")
-            self.assertEqual(ckpt_cfg.checkpoint_dir, ckpt_dir)
-            self.assertEqual(ckpt_cfg.vocab_size, loaded_model.config.vocab_size)
+            self.assertNotIn("data_path", saved_cfg["config"])
+            ckpt_meta, loaded_model = load_checkpoint(ckpt_dir, device="cpu")
+            self.assertEqual(ckpt_meta.stage, "pretrain")
+            self.assertEqual(ckpt_meta.model.vocab_size, loaded_model.config.vocab_size)
 
             # Non-training fields hit cache; training fields isolate; corrupt rebuilds.
             same_cfg = _tiny_cfg(tmp, max_iters=4, log_iters=99, eval_iters=2)
@@ -732,7 +783,7 @@ class PipelineTests(unittest.TestCase):
             ):
                 sample_main()
 
-            # Legacy GPT-2 weight inspection overrides stale config.json arch, plus train CLI.
+            # Legacy/stale config.json arch is overridden by safetensors weight inspection, plus train CLI.
             legacy_dir = tmp_path / "legacy_gpt2"
             legacy_dir.mkdir()
             save_model(
@@ -752,15 +803,22 @@ class PipelineTests(unittest.TestCase):
             (legacy_dir / "config.json").write_text(
                 json.dumps(
                     {
-                        "block_size": 8,
-                        "vocab_size": 64,
-                        "n_layer": 1,
-                        "n_head": 2,
-                        "n_embd": 8,
-                        "bias": False,
+                        "stage": "pretrain",
+                        "fingerprint": "legacy123",
                         "init_from": "scratch",
                         "tokenizer": "char",
-                        "arch": "modern",
+                        "model": {
+                            "block_size": 8,
+                            "vocab_size": 64,
+                            "n_layer": 1,
+                            "n_head": 2,
+                            "n_embd": 8,
+                            "dropout": 0.0,
+                            "bias": False,
+                            "arch": "modern",
+                        },
+                        "num_params": 100,
+                        "config": {"max_iters": 2},
                     }
                 ),
                 encoding="utf-8",
@@ -773,7 +831,14 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(initialize_model(auto_cfg)[0].config.arch, "gpt2")
 
             _reset_acc()
-            cuda_acc = build_accelerator(TrainConfig.auto("cuda", data_path=tmp_path))
+            cuda_cfg = TrainConfig.auto("cuda", data_path=tmp_path)
+            cuda_acc = build_accelerator(
+                device=cuda_cfg.device,
+                mixed_precision=cuda_cfg.mixed_precision,
+                gradient_accumulation_steps=cuda_cfg.gradient_accumulation_steps,
+                compile_model=cuda_cfg.compile,
+                compile_mode=cuda_cfg.compile_mode,
+            )
             assert cuda_acc.state.dynamo_plugin is not None
             self.assertEqual(cuda_acc.state.dynamo_plugin.mode, "reduce-overhead")
 
@@ -887,8 +952,8 @@ class PipelineTests(unittest.TestCase):
             saved_cfg = json.loads(
                 (cfg.checkpoint_dir / "config.json").read_text(encoding="utf-8")
             )
-            self.assertNotIn("text_file", saved_cfg)
-            self.assertNotIn("data_path", saved_cfg)
+            self.assertNotIn("text_file", saved_cfg["config"])
+            self.assertNotIn("data_path", saved_cfg["config"])
             self.assertIsInstance(saved_cfg["num_params"], int)
             self.assertEqual(len(saved_cfg["history"]), 3)
             self.assertIn("val_bpb", saved_cfg["losses"])
@@ -922,7 +987,22 @@ class PipelineTests(unittest.TestCase):
                 prepare_tokens(char_cfg)
             self.assertIsNone(load_tokenizer(char_cfg.meta_path).eot_token_id)
             acc, m, _ = train(char_cfg)
-            save_checkpoint(char_cfg, acc, m, losses={"train": 1.0, "val": 0.5})
+            unwrapped_m = acc.unwrap_model(m, keep_torch_compile=False)
+            assert isinstance(unwrapped_m, GPT)
+            save_stage_checkpoint(
+                acc,
+                m,
+                char_cfg.checkpoint_dir,
+                build_pretrain_meta(
+                    char_cfg,
+                    unwrapped_m,
+                    losses={
+                        "train": 1.0,
+                        "val": 0.5,
+                        "val_bpb": compute_bpb(0.5, char_cfg.meta_path) or 0.5,
+                    },
+                ),
+            )
             (tmp_path / "checkpoints" / "broken").mkdir(parents=True)
 
             runs = list_checkpoints(tmp_path)
@@ -1078,10 +1158,20 @@ class PipelineTests(unittest.TestCase):
                 (sft_ckpt / "config.json").read_text(encoding="utf-8")
             )
             self.assertEqual(saved_sft["stage"], "sft")
-            self.assertNotIn("data_path", saved_sft)
+            self.assertNotIn("data_path", saved_sft["config"])
+            self.assertNotIn("compile_mode", saved_sft["config"])
             self.assertIn("clean_stop_rate", saved_sft["metrics"])
             self.assertEqual(len(saved_sft["history"]), 3)
             self.assertNotIn("clean_stop_rate", saved_sft["history"][1])
+
+            # SFTConfig low-LR default min_lr works without crashing.
+            low_lr_sft = SFTConfig(
+                init_from=str(base_ckpt),
+                data_path=tmp_path,
+                device="cpu",
+                learning_rate=1e-5,
+            )
+            self.assertAlmostEqual(low_lr_sft.min_lr or 0.0, 1e-6)
 
             jsonl_path = tmp_path / "chat.jsonl"
             jsonl_path.write_text(
@@ -1107,6 +1197,7 @@ class PipelineTests(unittest.TestCase):
                 data_path=tmp_path,
                 device="cpu",
                 max_iters=3,
+                prompts_per_step=2,
                 group_size=2,
                 max_new_tokens=6,
                 log_iters=1,
@@ -1125,7 +1216,7 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(len(saved_rl["history"]), 3)
 
             _reset_acc()
-            rl_argv = f"src/rl.py --data-path {tmp} --device cpu --max-iters 2 --group-size 2 --max-new-tokens 4 --kl-coef 0.0 --log-iters 1 --eval-prompts 1".split()
+            rl_argv = f"src/rl.py --data-path {tmp} --device cpu --max-iters 2 --prompts-per-step 2 --group-size 2 --max-new-tokens 4 --kl-coef 0.0 --log-iters 1 --eval-prompts 1".split()
             with patch.object(sys, "argv", rl_argv):
                 rl_main()
 
@@ -1162,7 +1253,14 @@ class PipelineTests(unittest.TestCase):
             prepare_tokens(cfg)
             acc, trained_model, losses = train(cfg)
             self.assertIn("val", losses)
-            ckpt_dir = save_checkpoint(cfg, acc, trained_model, losses)
+            unwrapped_mps = acc.unwrap_model(trained_model, keep_torch_compile=False)
+            assert isinstance(unwrapped_mps, GPT)
+            ckpt_dir = save_stage_checkpoint(
+                acc,
+                trained_model,
+                cfg.checkpoint_dir,
+                build_pretrain_meta(cfg, unwrapped_mps, losses=losses),
+            )
             self.assertTrue((ckpt_dir / "model.safetensors").exists())
             texts = sample(
                 cfg,

@@ -390,7 +390,7 @@ def tokens_ready(config: TrainConfig) -> bool:
         return False
     if config.tokenizer == "bpe":
         return (
-            meta.get("bpe_vocab_size") == config.bpe_vocab_size
+            meta.get("bpe_vocab_size") == config.vocab_size
             and is_int(meta.get("eot_token_id"))
             and (config.token_dir / _BPE_TOKENIZER_FILE).is_file()
         )
@@ -417,7 +417,7 @@ def prepare_tokens(config: TrainConfig, overwrite: bool = False) -> Path:
         ds = download(config.download_path)
     bpe_tok: Tokenizer | None = None
     if config.tokenizer == "bpe":
-        tokenized, meta, bpe_tok = tokenize_bpe(ds, config.bpe_vocab_size)
+        tokenized, meta, bpe_tok = tokenize_bpe(ds, config.vocab_size)
     elif config.tokenizer == "gpt2":
         tokenized, meta = tokenize_gpt2(ds)
     else:
