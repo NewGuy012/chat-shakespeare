@@ -68,10 +68,10 @@ uv run python src/sample.py --list
 <summary>More CLI options, custom corpora, multi-GPU, tests, and CUDA tips</summary>
 
 ```bash
-# Custom corpus, pretrained GPT-2 fine-tuning, classic GPT-2 arch, or early stopping
+# Custom corpus, pretrained GPT-2 fine-tuning, classic GPT-2 arch, or disable early stopping
 uv run python src/train.py --text-file path/to/corpus.txt
 uv run python src/train.py --init-from gpt2 --lr 3e-4
-uv run python src/train.py --arch gpt2 --early-stopping 3
+uv run python src/train.py --arch gpt2 --early-stopping 0
 
 # Sampling modes: greedy, nucleus + seed + stop-on-EOT
 uv run python src/sample.py --prompt $'HAMLET:\n' --temperature 0
@@ -99,7 +99,7 @@ uv run python -m unittest discover -s tests
 | NVIDIA GPU (`cuda`) | ~11.02M params (`6` layers) | 256 | `bf16` / `fp16` |
 
 - [`main.py`](main.py) — Interactive marimo studio
-- [`src/`](src) — Tokenization, GPT model, pretraining, SFT, RL, sampling CLI, and Altair charts
+- [`src/`](src) — Configs, canonical checkpoints, tokenization, GPT model, pretraining, SFT, RL, sampling CLI, and Altair charts
 - [`docs/architecture.md`](docs/architecture.md) — Architecture guide, [hardware preset details](docs/architecture.md#hardware-presets), 8 experiments, and [code reading map](docs/architecture.md#code-reading-map)
 - `data/` — Cached downloads, tokenized splits, and checkpoints (created on first run)
 
