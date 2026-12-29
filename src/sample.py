@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -18,7 +18,7 @@ from hyperparameters import (
     validate_seed,
 )
 from model import GPT
-from tokenizer import get_eot_token_id, load_tokenizer, resolve_meta_path
+from tokenizer import TextTokenizer, load_tokenizer, resolve_meta_path
 from train import (
     checkpoint_ready,
     list_checkpoints,
@@ -56,8 +56,7 @@ def _prepare_generation(
     torch.device,
     GPT,
     torch.Tensor,
-    int,
-    Callable[[list[int]], str],
+    TextTokenizer,
     int | None,
 ]:
     device = torch.device(config.device)
@@ -71,17 +70,15 @@ def _prepare_generation(
         meta_path = resolve_meta_path(ckpt_cfg, data_path=config.data_path)
     else:
         loaded = model.to(device)
-        meta_path = resolve_meta_path(
-            config, data_path=config.data_path, vocab_size=loaded.config.vocab_size
-        )
+        meta_path = resolve_meta_path(config, data_path=config.data_path)
 
-    tok_vocab_size, encode, decode = load_tokenizer(meta_path)
-    eot_id = get_eot_token_id(meta_path) if sample_config.stop_on_eot else None
-    start_ids = encode(sample_config.start)
+    tok = load_tokenizer(meta_path)
+    eot_id = tok.eot_token_id if sample_config.stop_on_eot else None
+    start_ids = tok.encode(sample_config.start)
     if not start_ids:
         raise ValueError("Prompt encoded to zero tokens")
     x = torch.tensor(start_ids, dtype=torch.long, device=device).unsqueeze(0)
-    return device, loaded, x, tok_vocab_size, decode, eot_id
+    return device, loaded, x, tok, eot_id
 
 
 def sample_stream(
@@ -96,7 +93,7 @@ def sample_stream(
             f"sample_stream requires num_samples=1, got {sample_config.num_samples}"
         )
 
-    device, loaded, x, tok_vocab_size, decode, stop_token_id = _prepare_generation(
+    device, loaded, x, tok, stop_token_id = _prepare_generation(
         config, sample_config, model, checkpoint_dir
     )
     if sample_config.max_new_tokens == 0:
@@ -108,25 +105,25 @@ def sample_stream(
         torch.no_grad(),
         autocast_context(device, config.mixed_precision),
     ):
-        for tok in loaded.generate_stream(
+        for tok_id in loaded.generate_stream(
             x,
             sample_config.max_new_tokens,
             temperature=sample_config.temperature,
             top_k=sample_config.top_k,
             top_p=sample_config.top_p,
-            valid_vocab_size=tok_vocab_size,
+            valid_vocab_size=tok.vocab_size,
             stop_token_id=stop_token_id,
             seed=sample_config.seed,
         ):
-            pending_ids.append(int(tok.item()))
-            piece = decode(pending_ids)
+            pending_ids.append(int(tok_id.item()))
+            piece = tok.decode(pending_ids)
             if piece.endswith("\ufffd") and len(pending_ids) < 4:
                 continue
             pending_ids.clear()
             if piece:
                 yield piece
     if pending_ids:
-        tail = decode(pending_ids)
+        tail = tok.decode(pending_ids)
         if tail:
             yield tail
 
@@ -157,7 +154,7 @@ def sample(
             print("\n---------------")
         return [sample_config.start + "".join(chunks)]
 
-    device, loaded, x, tok_vocab_size, decode, stop_token_id = _prepare_generation(
+    device, loaded, x, tok, stop_token_id = _prepare_generation(
         config, sample_config, model, checkpoint_dir
     )
     prompt_len = x.size(1)
@@ -176,7 +173,7 @@ def sample(
             temperature=sample_config.temperature,
             top_k=sample_config.top_k,
             top_p=sample_config.top_p,
-            valid_vocab_size=tok_vocab_size,
+            valid_vocab_size=tok.vocab_size,
             stop_token_id=stop_token_id,
             seed=sample_config.seed,
         )
@@ -186,7 +183,7 @@ def sample(
                 if stop_token_id in gen_ids:
                     gen_ids = gen_ids[: gen_ids.index(stop_token_id)]
                 row = row[:prompt_len] + gen_ids
-            text = decode(row)
+            text = tok.decode(row)
             outputs.append(text)
             if not quiet:
                 print(text)

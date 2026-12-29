@@ -44,7 +44,6 @@ from sft import main as sft_main
 from tokenizer import (
     compute_bpb,
     download,
-    get_eot_token_id,
     load_text_file,
     load_tokenizer,
     prepare_tokens,
@@ -135,11 +134,21 @@ class PipelineTests(unittest.TestCase):
 
             tok_bpe, meta_bpe, obj_bpe = tokenize_bpe(_DS, bpe_cfg.bpe_vocab_size)
             save_tokens(bpe_cfg, tok_bpe, meta_bpe, obj_bpe)
-            vocab, enc, dec = load_tokenizer(bpe_cfg.meta_path)
-            self.assertEqual(vocab, meta_bpe["vocab_size"])
+            bpe = load_tokenizer(bpe_cfg.meta_path)
+            self.assertEqual(bpe.vocab_size, meta_bpe["vocab_size"])
+            self.assertEqual(bpe.eot_token_id, meta_bpe["eot_token_id"])
             self.assertEqual(
-                dec(enc("hello? — <|endoftext|>")), "hello? — <|endoftext|>"
+                bpe.decode(bpe.encode("hello? — <|endoftext|>")),
+                "hello? — <|endoftext|>",
             )
+            # Raw corpus text containing literal <|endoftext|> is encoded as ordinary bytes (only 1 boundary EOT).
+            lit_ds = {
+                "train": {"text": ["alpha <|endoftext|> beta " * 4]},
+                "test": {"text": ["alpha <|endoftext|> beta"]},
+            }
+            lit_tok, lit_meta, _ = tokenize_bpe(lit_ds, 260)
+            self.assertEqual(lit_tok["val"].count(lit_meta["eot_token_id"]), 1)
+
             with self.assertRaises(ValueError):
                 tokenize_bpe(_DS, 256)
             self.assertEqual(tokenize_bpe(_DS, 257)[1]["vocab_size"], 257)
@@ -147,20 +156,34 @@ class PipelineTests(unittest.TestCase):
             # Path traversal in meta.json cannot escape token_dir.
             poisoned = {**meta_bpe, "tokenizer_file": "../../etc/passwd"}
             bpe_cfg.meta_path.write_text(json.dumps(poisoned), encoding="utf-8")
-            self.assertEqual(load_tokenizer(bpe_cfg.meta_path)[0], vocab)
+            self.assertEqual(
+                load_tokenizer(bpe_cfg.meta_path).vocab_size, bpe.vocab_size
+            )
+
+            # Legacy meta.json missing BPB stats fails tokens_ready().
+            stale = {
+                "tokenizer": "bpe",
+                "vocab_size": meta_bpe["vocab_size"],
+                "bpe_vocab_size": bpe_cfg.bpe_vocab_size,
+            }
+            bpe_cfg.meta_path.write_text(json.dumps(stale), encoding="utf-8")
+            self.assertFalse(tokens_ready(bpe_cfg))
+            bpe_cfg.meta_path.write_text(json.dumps(meta_bpe), encoding="utf-8")
+            self.assertTrue(tokens_ready(bpe_cfg))
 
             tok_char, meta_char = tokenize_char(_DS)
             save_tokens(char_cfg, tok_char, meta_char)
-            v_c, enc_c, dec_c = load_tokenizer(char_cfg.meta_path)
-            self.assertEqual(v_c, meta_char["vocab_size"])
-            self.assertEqual(dec_c(enc_c("First:")), "First:")
+            char_tok = load_tokenizer(char_cfg.meta_path)
+            self.assertEqual(char_tok.vocab_size, meta_char["vocab_size"])
+            self.assertIsNone(char_tok.eot_token_id)
+            self.assertEqual(char_tok.decode(char_tok.encode("First:")), "First:")
             with self.assertRaises(ValueError):
-                enc_c("€")
+                char_tok.encode("€")
 
             tok_gpt2, meta_gpt2 = tokenize_gpt2(_DS)
             self.assertEqual(meta_gpt2["vocab_size"], GPT2_VOCAB_SIZE)
             self.assertGreater(len(tok_gpt2["train"]), 0)
-            self.assertEqual(load_tokenizer(None)[0], GPT2_VOCAB_SIZE)
+            self.assertEqual(load_tokenizer(None).vocab_size, GPT2_VOCAB_SIZE)
 
             # CSV download and local cache hit via huggingface_hub.
             csv_dir = tmp_path / "hf_csv"
@@ -171,8 +194,8 @@ class PipelineTests(unittest.TestCase):
                 "tokenizer.hf_hub_download",
                 side_effect=lambda **kw: str(csv_dir / kw["filename"]),
             ) as mock_hf:
-                dl1 = download(bpe_cfg)
-                dl2 = download(bpe_cfg)
+                dl1 = download(bpe_cfg.download_path)
+                dl2 = download(bpe_cfg.download_path)
                 self.assertEqual(mock_hf.call_count, 2)
                 self.assertEqual(dl1, dl2)
                 self.assertEqual(dl1["train"]["text"], ["ROMEO:\nHi"])
@@ -599,7 +622,7 @@ class PipelineTests(unittest.TestCase):
             # Vocab padding masks invalid token IDs + UTF-8 streaming + EOT batch trimming.
             char_cfg = _tiny_cfg(tmp, tokenizer="char")
             prepare_tokens(char_cfg)
-            raw_vocab = load_tokenizer(char_cfg.meta_path)[0]
+            raw_vocab = load_tokenizer(char_cfg.meta_path).vocab_size
             char_model, _ = initialize_model(char_cfg)
             self.assertEqual(char_model.config.vocab_size, 64)
             with torch.no_grad():
@@ -615,8 +638,8 @@ class PipelineTests(unittest.TestCase):
                 and all(t.startswith("First") and len(t) == 11 for t in texts)
             )
 
-            _, enc, _ = load_tokenizer(cfg.meta_path)
-            em_dash_ids = enc("—")
+            bpe_tok = load_tokenizer(cfg.meta_path)
+            em_dash_ids = bpe_tok.encode("—")
             self.assertGreater(len(em_dash_ids), 1)
             fake_toks = [torch.tensor([tid]) for tid in em_dash_ids]
             with patch.object(
@@ -631,12 +654,12 @@ class PipelineTests(unittest.TestCase):
                 )
             self.assertEqual("".join(chunks), "—")
 
-            eot_id = get_eot_token_id(cfg.meta_path)
+            eot_id = bpe_tok.eot_token_id
             assert eot_id is not None
             fake_batch = torch.tensor(
                 [
-                    enc("First") + [eot_id, enc("a")[0]],
-                    enc("First") + [enc("a")[0], eot_id],
+                    bpe_tok.encode("First") + [eot_id, bpe_tok.encode("a")[0]],
+                    bpe_tok.encode("First") + [bpe_tok.encode("a")[0], eot_id],
                 ],
                 dtype=torch.long,
             )
@@ -891,13 +914,13 @@ class PipelineTests(unittest.TestCase):
             self.assertAlmostEqual(
                 compute_bpb(4.0, cfg.meta_path) or 0.0, expected_bpb, places=6
             )
-            self.assertIsNotNone(get_eot_token_id(cfg.meta_path))
+            self.assertIsNotNone(load_tokenizer(cfg.meta_path).eot_token_id)
 
             _reset_acc()
             char_cfg = _tiny_cfg(tmp, tokenizer="char", max_iters=2, log_iters=1)
             with patch("tokenizer.download", return_value=_DS):
                 prepare_tokens(char_cfg)
-            self.assertIsNone(get_eot_token_id(char_cfg.meta_path))
+            self.assertIsNone(load_tokenizer(char_cfg.meta_path).eot_token_id)
             acc, m, _ = train(char_cfg)
             save_checkpoint(char_cfg, acc, m, losses={"train": 1.0, "val": 0.5})
             (tmp_path / "checkpoints" / "broken").mkdir(parents=True)

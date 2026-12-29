@@ -407,9 +407,7 @@ def _(
     topp_slider,
 ):
     _raw_prompt = prompt_box.value or "\n"
-    _xray_meta = resolve_meta_path(
-        active_cfg, data_path=active_cfg.data_path, vocab_size=model.config.vocab_size
-    )
+    _xray_meta = resolve_meta_path(active_cfg, data_path=active_cfg.data_path)
     _top_k_xray, _top_p_xray = sampling_limits(topk_slider, topp_slider)
 
     _xray_error: str | None = None
@@ -419,11 +417,12 @@ def _(
     _decode_fn = None
 
     try:
-        _tok_vocab_size, _encode_fn, _decode_fn = load_tokenizer(_xray_meta)
-        _ids = _encode_fn(_raw_prompt)
+        _tok = load_tokenizer(_xray_meta)
+        _decode_fn = _tok.decode
+        _ids = _tok.encode(_raw_prompt)
         if not _ids:
             raise ValueError("Prompt encoded to zero tokens")
-        _pieces = [(tid, _decode_fn([tid])) for tid in _ids]
+        _pieces = [(tid, _tok.decode([tid])) for tid in _ids]
         _device = torch.device(active_cfg.device)
         _idx = torch.tensor(_ids, dtype=torch.long, device=_device).unsqueeze(0)
         with (
@@ -436,7 +435,7 @@ def _(
                 temperature=float(temp_slider.value),
                 top_k=_top_k_xray,
                 top_p=_top_p_xray,
-                valid_vocab_size=_tok_vocab_size,
+                valid_vocab_size=_tok.vocab_size,
                 top_n=10,
                 capture_attention=True,
             )

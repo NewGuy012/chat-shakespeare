@@ -33,11 +33,11 @@ from hyperparameters import (
 )
 from model import GPT
 from tokenizer import (
-    _split_texts,
+    TextTokenizer,
     download,
-    get_eot_token_id,
     load_tokenizer,
     resolve_meta_path,
+    split_texts,
 )
 from train import (
     build_accelerator,
@@ -163,7 +163,7 @@ def extract_dialogue_pairs(
     ds: dict[str, Any],
 ) -> dict[str, list[tuple[str, str]]]:
     """Parse consecutive (Speaker A cue, Speaker B reply) pairs from Tiny Shakespeare."""
-    train_items, val_items = _split_texts(ds)
+    train_items, val_items = split_texts(ds)
     out: dict[str, list[tuple[str, str]]] = {}
     for split, items in (("train", train_items), ("val", val_items)):
         blocks = [b.strip() for b in "\n\n".join(items).split("\n\n") if b.strip()]
@@ -318,26 +318,18 @@ def load_eot_stage(
     data_path: Path,
     dropout: float,
     stage_name: str,
-) -> tuple[
-    TrainConfig,
-    GPT,
-    int,
-    int,
-    Callable[[str], list[int]],
-    Callable[[list[int]], str],
-]:
+) -> tuple[TrainConfig, GPT, TextTokenizer, int]:
     """Load checkpoint, resolve tokenizer, and require <|endoftext|> support."""
     ckpt_dir = Path(init_from)
     ckpt_cfg, model = load_checkpoint(ckpt_dir, dropout=dropout)
     meta_path = resolve_meta_path(ckpt_cfg, data_path=data_path)
-    eot_id = get_eot_token_id(meta_path)
-    if eot_id is None:
+    tok = load_tokenizer(meta_path)
+    if tok.eot_token_id is None:
         raise ValueError(
             f"{stage_name} requires a tokenizer with <|endoftext|> ('bpe' or 'gpt2'); "
             f"checkpoint {ckpt_dir} uses {ckpt_cfg.tokenizer!r}"
         )
-    tok_vocab_size, encode, decode = load_tokenizer(meta_path)
-    return ckpt_cfg, model, eot_id, tok_vocab_size, encode, decode
+    return ckpt_cfg, model, tok, tok.eot_token_id
 
 
 @torch.no_grad()
@@ -461,7 +453,7 @@ def train_sft(
     list[dict[str, float | int]],
 ]:
     """Run Stage 2 SFT on a pretrained checkpoint and return trained artifacts."""
-    ckpt_cfg, model, eot_id, tok_vocab_size, encode, decode = load_eot_stage(
+    ckpt_cfg, model, tok, eot_id = load_eot_stage(
         sft_cfg.init_from, sft_cfg.data_path, sft_cfg.dropout, "Stage 2 SFT"
     )
     train_view = _build_train_view(ckpt_cfg, sft_cfg)
@@ -472,16 +464,11 @@ def train_sft(
     if sft_cfg.data_file is not None:
         raw_splits = load_jsonl_pairs(sft_cfg.data_file)
     else:
-        if accelerator.is_main_process:
-            raw_ds = download(train_view)
-            accelerator.wait_for_everyone()
-        else:
-            accelerator.wait_for_everyone()
-            raw_ds = download(train_view)
+        raw_ds = download(train_view.download_path, accelerator=accelerator)
         raw_splits = extract_dialogue_pairs(raw_ds)
 
     encoded_splits = {
-        split: encode_sft_pairs(pairs, encode, eot_id, model.config.block_size)
+        split: encode_sft_pairs(pairs, tok.encode, eot_id, model.config.block_size)
         for split, pairs in raw_splits.items()
     }
     eval_prompts = [p for p, _ in raw_splits["val"][: sft_cfg.eval_samples]]
@@ -553,10 +540,10 @@ def train_sft(
                 turn_metrics = evaluate_turn_metrics(
                     unwrapped_base,
                     eval_prompts,
-                    encode,
-                    decode,
+                    tok.encode,
+                    tok.decode,
                     eot_id,
-                    tok_vocab_size,
+                    tok.vocab_size,
                     accelerator.device,
                     train_view.mixed_precision,
                     seed=sft_cfg.seed if sft_cfg.seed is not None else 42,

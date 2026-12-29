@@ -7,6 +7,7 @@ import math
 import shutil
 from collections import Counter, defaultdict
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,6 @@ from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers
 from hyperparameters import (
     BPE_MIN_VOCAB_SIZE,
     DEFAULT_BPE_VOCAB_SIZE,
-    GPT2_VOCAB_SIZE,
     TrainConfig,
     atomic_path,
     is_int,
@@ -42,6 +42,17 @@ _GPT2_SPLIT_PATTERN = (
 _GPT2_SPLIT_RE = regex.compile(_GPT2_SPLIT_PATTERN)
 
 
+@dataclass(frozen=True)
+class TextTokenizer:
+    """Loaded tokenizer bundle avoiding repeated meta.json and tokenizer.json reads."""
+
+    kind: str
+    vocab_size: int
+    eot_token_id: int | None
+    encode: Callable[[str], list[int]]
+    decode: Callable[[list[int]], str]
+
+
 @lru_cache(maxsize=1)
 def _byte_to_unicode() -> dict[int, str]:
     """Return GPT-2 reversible byte-to-Unicode table for byte-level BPE."""
@@ -60,8 +71,8 @@ def _byte_to_unicode() -> dict[int, str]:
     return {b: chr(c) for b, c in zip(bs, cs, strict=True)}
 
 
-def _train_byte_bpe(items: list[str], vocab_size: int) -> Tokenizer:
-    """Train a byte-level BPE Tokenizer (v1 spec) from training text items."""
+def _train_byte_bpe(items: list[str], vocab_size: int) -> tuple[Tokenizer, Any]:
+    """Train a byte-level BPE Tokenizer (v1 spec), returning (tokenizer, ordinary_compiled)."""
     if vocab_size < BPE_MIN_VOCAB_SIZE:
         raise ValueError(
             f"vocab_size must be >= {BPE_MIN_VOCAB_SIZE}, got {vocab_size}"
@@ -130,8 +141,10 @@ def _train_byte_bpe(items: list[str], vocab_size: int) -> Tokenizer:
         Regex(_GPT2_SPLIT_PATTERN), behavior="isolated"
     )
     tok.decoder = decoders.ByteLevel()
+    # Compile before adding special tokens so raw corpus text matches tiktoken.encode_ordinary.
+    ordinary_compiled = tok.compile()
     tok.add_special_tokens([_EOT_TOKEN])
-    return tok
+    return tok, ordinary_compiled
 
 
 @lru_cache(maxsize=1)
@@ -183,10 +196,10 @@ def load_text_file(
     }
 
 
-def _split_texts(ds: dict[str, Any]) -> tuple[list[str], list[str]]:
-    val_split = "validation" if "validation" in ds else "test"
+def split_texts(ds: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Extract non-empty train and test/val text lists from a dataset dict."""
     train_items = list(ds["train"]["text"])
-    val_items = list(ds[val_split]["text"])
+    val_items = list(ds["test"]["text"])
     if not any(train_items):
         raise ValueError("Cannot tokenize empty training dataset")
     return train_items, val_items
@@ -202,22 +215,36 @@ def _read_split_csv(path: Path) -> list[str]:
         return [row[col] for row in reader]
 
 
-def download(config: TrainConfig) -> dict[str, dict[str, list[str]]]:
-    """Download or load cached tiny-shakespeare CSV splits."""
-    splits: dict[str, dict[str, list[str]]] = {}
-    for split in ("train", "test"):
-        dst = config.download_path / f"{split}.csv"
-        if not dst.is_file():
-            src = hf_hub_download(
-                repo_id=_DATASET_REPO,
-                filename=f"{split}.csv",
-                repo_type="dataset",
-                revision=_DATASET_REVISION,
-            )
-            with atomic_path(dst) as tmp:
-                shutil.copyfile(src, tmp)
-        splits[split] = {"text": _read_split_csv(dst)}
-    return splits
+def download(
+    download_path: Path, accelerator: Any = None
+) -> dict[str, dict[str, list[str]]]:
+    """Download or load cached tiny-shakespeare CSV splits (multi-GPU safe)."""
+    download_path = Path(download_path)
+
+    def _ensure_files() -> None:
+        for split in ("train", "test"):
+            dst = download_path / f"{split}.csv"
+            if not dst.is_file():
+                src = hf_hub_download(
+                    repo_id=_DATASET_REPO,
+                    filename=f"{split}.csv",
+                    repo_type="dataset",
+                    revision=_DATASET_REVISION,
+                )
+                with atomic_path(dst) as tmp:
+                    shutil.copyfile(src, tmp)
+
+    if accelerator is not None:
+        if accelerator.is_main_process:
+            _ensure_files()
+        accelerator.wait_for_everyone()
+    else:
+        _ensure_files()
+
+    return {
+        split: {"text": _read_split_csv(download_path / f"{split}.csv")}
+        for split in ("train", "test")
+    }
 
 
 def _split_stats(
@@ -238,7 +265,7 @@ def tokenize_char(
     ds: dict[str, Any],
 ) -> tuple[dict[str, list[int]], dict[str, Any]]:
     """Character-level tokenize train/val splits and return (tokenized, meta)."""
-    train_items, val_items = _split_texts(ds)
+    train_items, val_items = split_texts(ds)
     train_text = "".join(train_items)
     val_text = "".join(val_items)
     chars = sorted(set(train_text + val_text))
@@ -262,8 +289,8 @@ def tokenize_bpe(
     vocab_size: int = DEFAULT_BPE_VOCAB_SIZE,
 ) -> tuple[dict[str, list[int]], dict[str, Any], Tokenizer]:
     """Train a byte-level BPE tokenizer and return (tokenized, meta, tokenizer)."""
-    train_items, val_items = _split_texts(ds)
-    tok = _train_byte_bpe(train_items, vocab_size)
+    train_items, val_items = split_texts(ds)
+    tok, ordinary_compiled = _train_byte_bpe(train_items, vocab_size)
     compiled = tok.compile()
 
     eot_id = compiled.token_to_id(_EOT_TOKEN)
@@ -272,7 +299,7 @@ def tokenize_bpe(
 
     def encode_split(items: list[str]) -> list[int]:
         ids: list[int] = []
-        for encoding in compiled.encode_batch(items):
+        for encoding in ordinary_compiled.encode_batch(items):
             ids.extend(encoding.ids)
             ids.append(eot_id)
         return ids
@@ -301,7 +328,7 @@ def tokenize_gpt2(
 ) -> tuple[dict[str, list[int]], dict[str, Any]]:
     """Tokenize train/val splits with GPT-2 BPE (tiktoken) and return (tokenized, meta)."""
     enc = _gpt2_encoding()
-    train_items, val_items = _split_texts(ds)
+    train_items, val_items = split_texts(ds)
 
     def encode_split(items: list[str]) -> list[int]:
         ids: list[int] = []
@@ -341,13 +368,20 @@ def save_tokens(
 
 
 def tokens_ready(config: TrainConfig) -> bool:
-    """Return True when valid tokenized splits and matching meta.json exist on disk."""
+    """Return True when valid tokenized splits and complete meta.json exist on disk."""
     meta = read_json(config.meta_path)
     if meta is None or meta.get("tokenizer") != config.tokenizer:
         return False
-    vocab_size = meta.get("vocab_size")
-    if not is_int(vocab_size) or vocab_size < 1:
-        return False
+    for stat_key in (
+        "vocab_size",
+        "train_bytes",
+        "val_bytes",
+        "train_tokens",
+        "val_tokens",
+    ):
+        stat_val = meta.get(stat_key)
+        if not is_int(stat_val) or stat_val < 1:
+            return False
     train_keys = read_safetensors_keys(config.train_path)
     val_keys = read_safetensors_keys(config.val_path)
     if train_keys is None or "train" not in train_keys:
@@ -357,12 +391,13 @@ def tokens_ready(config: TrainConfig) -> bool:
     if config.tokenizer == "bpe":
         return (
             meta.get("bpe_vocab_size") == config.bpe_vocab_size
+            and is_int(meta.get("eot_token_id"))
             and (config.token_dir / _BPE_TOKENIZER_FILE).is_file()
         )
     if config.tokenizer == "char":
         chars = meta.get("chars")
         return isinstance(chars, str) and len(chars) > 0
-    return True
+    return is_int(meta.get("eot_token_id"))
 
 
 def prepare_tokens(config: TrainConfig, overwrite: bool = False) -> Path:
@@ -379,7 +414,7 @@ def prepare_tokens(config: TrainConfig, overwrite: bool = False) -> Path:
             f"Cached tokens missing for corpus_id={config.corpus_id!r}; pass --text-file to re-tokenize"
         )
     else:
-        ds = download(config)
+        ds = download(config.download_path)
     bpe_tok: Tokenizer | None = None
     if config.tokenizer == "bpe":
         tokenized, meta, bpe_tok = tokenize_bpe(ds, config.bpe_vocab_size)
@@ -391,10 +426,8 @@ def prepare_tokens(config: TrainConfig, overwrite: bool = False) -> Path:
     return config.token_dir
 
 
-def load_tokenizer(
-    meta_path: Path | None = None,
-) -> tuple[int, Callable[[str], list[int]], Callable[[list[int]], str]]:
-    """Return (vocab_size, encode, decode) from meta.json or GPT-2 BPE."""
+def load_tokenizer(meta_path: Path | None = None) -> TextTokenizer:
+    """Load a TextTokenizer bundle from meta.json or GPT-2 BPE."""
     if meta_path is not None:
         meta = read_json_dict(meta_path)
         tok_kind = meta.get("tokenizer")
@@ -403,6 +436,8 @@ def load_tokenizer(
             compiled = Tokenizer.from_file(
                 str(meta_path.parent / _BPE_TOKENIZER_FILE)
             ).compile()
+            raw_eot = meta.get("eot_token_id")
+            eot_id = raw_eot if is_int(raw_eot) else compiled.token_to_id(_EOT_TOKEN)
 
             def encode_bpe(text: str) -> list[int]:
                 return compiled.encode(text).ids
@@ -410,7 +445,13 @@ def load_tokenizer(
             def decode_bpe(ids: list[int]) -> str:
                 return compiled.decode(ids, skip_special_tokens=False)
 
-            return compiled.get_vocab_size(), encode_bpe, decode_bpe
+            return TextTokenizer(
+                kind="bpe",
+                vocab_size=compiled.get_vocab_size(),
+                eot_token_id=eot_id,
+                encode=encode_bpe,
+                decode=decode_bpe,
+            )
 
         if tok_kind == "char":
             chars = meta.get("chars")
@@ -430,7 +471,13 @@ def load_tokenizer(
             def decode_char(ids: list[int]) -> str:
                 return "".join(itos[i] for i in ids)
 
-            return len(chars), encode_char, decode_char
+            return TextTokenizer(
+                kind="char",
+                vocab_size=len(chars),
+                eot_token_id=None,
+                encode=encode_char,
+                decode=decode_char,
+            )
 
         if tok_kind != "gpt2":
             raise ValueError(f"Unsupported tokenizer {tok_kind!r} in {meta_path}")
@@ -440,28 +487,13 @@ def load_tokenizer(
     def encode_gpt2(text: str) -> list[int]:
         return enc.encode(text, allowed_special={_EOT_TOKEN})
 
-    return enc.n_vocab, encode_gpt2, enc.decode
-
-
-def get_eot_token_id(meta_path: Path | None = None) -> int | None:
-    """Return the <|endoftext|> token ID for the configured tokenizer, or None for char."""
-    if meta_path is None:
-        return _gpt2_encoding().eot_token
-    meta = read_json_dict(meta_path)
-    tok_kind = meta.get("tokenizer")
-    if tok_kind == "char":
-        return None
-    if tok_kind == "gpt2":
-        return _gpt2_encoding().eot_token
-    if tok_kind == "bpe":
-        eot_id = meta.get("eot_token_id")
-        if is_int(eot_id):
-            return eot_id
-        compiled = Tokenizer.from_file(
-            str(meta_path.parent / _BPE_TOKENIZER_FILE)
-        ).compile()
-        return compiled.token_to_id(_EOT_TOKEN)
-    raise ValueError(f"Unsupported tokenizer {tok_kind!r} in {meta_path}")
+    return TextTokenizer(
+        kind="gpt2",
+        vocab_size=enc.n_vocab,
+        eot_token_id=enc.eot_token,
+        encode=encode_gpt2,
+        decode=enc.decode,
+    )
 
 
 def compute_bpb(val_loss: float, meta_path: Path | None) -> float | None:
@@ -481,12 +513,9 @@ def compute_bpb(val_loss: float, meta_path: Path | None) -> float | None:
 def resolve_meta_path(
     cfg: TrainConfig,
     data_path: Path | None = None,
-    vocab_size: int | None = None,
 ) -> Path | None:
     """Return tokenizer meta.json path for cfg, or None for GPT-2 BPE."""
-    if cfg.tokenizer == "gpt2" or (
-        vocab_size is not None and vocab_size >= GPT2_VOCAB_SIZE
-    ):
+    if cfg.tokenizer == "gpt2":
         return None
     if cfg.meta_path.is_file():
         return cfg.meta_path

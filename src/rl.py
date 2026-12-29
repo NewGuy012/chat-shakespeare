@@ -348,7 +348,7 @@ def train_rl(
     list[dict[str, float | int]],
 ]:
     """Run Stage 3 verifiable-reward mini-GRPO and return trained artifacts."""
-    ckpt_cfg, model, eot_id, tok_vocab_size, encode, decode = load_eot_stage(
+    ckpt_cfg, model, tok, eot_id = load_eot_stage(
         rl_cfg.init_from, rl_cfg.data_path, 0.0, "Stage 3 RL"
     )
     if rl_cfg.max_new_tokens >= model.config.block_size:
@@ -361,16 +361,11 @@ def train_rl(
     if rl_cfg.seed is not None:
         set_seed(rl_cfg.seed)
 
-    if accelerator.is_main_process:
-        raw_ds = download(train_view)
-        accelerator.wait_for_everyone()
-    else:
-        accelerator.wait_for_everyone()
-        raw_ds = download(train_view)
+    raw_ds = download(train_view.download_path, accelerator=accelerator)
     dialogue = extract_dialogue_pairs(raw_ds)
     prompt_limit = max(1, model.config.block_size - rl_cfg.max_new_tokens)
     train_prompts = [
-        ids for p, _ in dialogue["train"] if (ids := encode(p)[-prompt_limit:])
+        ids for p, _ in dialogue["train"] if (ids := tok.encode(p)[-prompt_limit:])
     ]
     eval_cues = [p for p, _ in dialogue["val"][: rl_cfg.eval_prompts]]
     if not train_prompts:
@@ -428,7 +423,7 @@ def train_rl(
                 rl_cfg.max_new_tokens,
                 temperature=rl_cfg.temperature,
                 top_k=rl_cfg.top_k,
-                valid_vocab_size=tok_vocab_size,
+                valid_vocab_size=tok.vocab_size,
                 stop_token_id=eot_id,
                 seed=rollout_seed,
             )
@@ -437,7 +432,7 @@ def train_rl(
         x_seq = rollouts[:, :-1].contiguous()
         y_seq = rollouts[:, 1:].contiguous()
         start_pos = prompt_len - 1
-        mask, scored = _decode_and_mask_rollouts(gen, eot_id, decode)
+        mask, scored = _decode_and_mask_rollouts(gen, eot_id, tok.decode)
         rewards_t = torch.tensor(
             [s["reward"] for s in scored],
             dtype=torch.float32,
@@ -446,12 +441,12 @@ def train_rl(
 
         with torch.no_grad(), accelerator.autocast():
             ref_logp = token_logprobs(
-                ref_model, x_seq, y_seq, tok_vocab_size, start_pos=start_pos
+                ref_model, x_seq, y_seq, tok.vocab_size, start_pos=start_pos
             )
 
         with accelerator.autocast():
             policy_logp = token_logprobs(
-                model, x_seq, y_seq, tok_vocab_size, start_pos=start_pos
+                model, x_seq, y_seq, tok.vocab_size, start_pos=start_pos
             )
             loss, kl = grpo_loss(
                 policy_logp, ref_logp, mask, rewards_t, kl_coef=rl_cfg.kl_coef
@@ -472,10 +467,10 @@ def train_rl(
                 metrics = evaluate_couplet_metrics(
                     unwrapped,
                     eval_cues,
-                    encode,
-                    decode,
+                    tok.encode,
+                    tok.decode,
                     eot_id,
-                    tok_vocab_size,
+                    tok.vocab_size,
                     rl_cfg,
                     accelerator.device,
                 )
